@@ -1,0 +1,44 @@
+# Default configuration for Local Task Automation Studio.
+# On first run these defaults are copied to the application data directory
+# (<project>/.app_data by default) as settings.yaml, where the app reads them.
+# Values here are safe defaults only - never put credentials in this file.
+
+app:
+  # Timezone used for schedules and displayed times.
+  # "local" = this computer's timezone. Or an IANA name like "Europe/Berlin".
+  timezone: "local"
+  # Allowed directories for file operations. Paths outside these roots are rejected.
+  allowed_directories: []   # empty -> the download directory and data dir are used
+
+browser:
+  # chromium | firefox | webkit (chromium is the tested default)
+  engine: chromium
+  # Run with a visible browser window by default.
+  headless: false
+  # Dedicated persistent profile so sessions are managed, never extracted.
+  user_data_dir: ""          # empty -> <data_dir>/browser_profile
+
+execution:
+  # Default per-step timeout in seconds.
+  timeout_seconds: 30
+  # Whole-workflow timeout in seconds.
+  workflow_timeout_seconds: 600
+  retry_count: 2
+  # Download target folder.
+  download_dir: ""           # empty -> <data_dir>/downloads
+
+logging:
+  save_logs: true
+  capture_screenshots: true
+  log_level: INFO
+
+ollama:
+  # Optional. The app works fully without Ollama.
+  enabled: false
+  endpoint: "http://localhost:11434"
+  model: "llama3.2"
+
+security:
+  # Validate uploaded documentation.
+  max_upload_bytes: 1048576  # 1 MiB
+  allowed_upload_types: [".txt", ".md", ".markdown", ".yaml", ".yml"]

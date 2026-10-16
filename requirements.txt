@@ -1,0 +1,5 @@
+streamlit>=1.40
+playwright>=1.48
+PyYAML>=6.0
+pytest>=8.0
+pyautogui>=0.9.54

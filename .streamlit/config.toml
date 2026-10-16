@@ -1,0 +1,11 @@
+# Streamlit configuration for Local Task Automation Studio.
+# - Bind to localhost only: never expose the app to the public internet.
+# - Disable usage statistics: no telemetry leaves this computer.
+
+[server]
+address = "127.0.0.1"
+headless = true
+maxUploadSize = 1
+
+[browser]
+gatherUsageStats = false

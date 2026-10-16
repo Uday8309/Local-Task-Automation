@@ -1,0 +1,34 @@
+# Safe example: open a public test page and verify its title.
+# Runs entirely against https://example.com - no accounts, no downloads.
+
+workflow_id: wf_example_safe
+name: Safe page check
+description: Open example.com and verify the page text.
+version: 1
+timeout: 120
+expected_outcome: Page shows This domain is for use in documentation examples
+steps:
+  - step_id: step_1
+    action: open_url
+    url: https://example.com
+    description: Open https://example.com
+    timeout: 30
+    retry_count: 2
+  - step_id: step_2
+    action: verify_text
+    value: This domain is for use in documentation examples
+    description: Verify the page shows the example.com documentation notice
+    timeout: 20
+    retry_count: 1
+  - step_id: step_3
+    action: verify_url
+    value: example.com
+    description: Verify the browser is on example.com
+    timeout: 10
+    retry_count: 1
+  - step_id: step_4
+    action: take_screenshot
+    target: safe_example
+    description: Capture a screenshot of the page
+    timeout: 20
+    retry_count: 0

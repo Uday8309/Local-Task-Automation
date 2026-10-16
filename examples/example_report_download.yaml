@@ -1,0 +1,38 @@
+# Structured workflow version of example_report_download.md
+workflow_id: wf_example_report_download
+name: Monthly report download
+description: Download the monthly report, save it to a folder and verify the result.
+version: 1
+timeout: 300
+expected_outcome: A new report file exists in the reports folder
+steps:
+  - step_id: step_1
+    action: open_url
+    url: https://example.com/reports
+    description: Open the reporting page
+    timeout: 30
+    retry_count: 2
+  - step_id: step_2
+    action: click
+    target: 'role=button[name="Download report"]'
+    description: Click the Download report button
+    timeout: 20
+    retry_count: 2
+  - step_id: step_3
+    action: wait_for_download
+    value: reports
+    description: Wait for the download and save it to the reports folder
+    timeout: 90
+    retry_count: 0
+  - step_id: step_4
+    action: verify_text
+    value: Thank you
+    description: Verify the page shows "Thank you"
+    timeout: 20
+    retry_count: 1
+  - step_id: step_5
+    action: take_screenshot
+    target: report_download
+    description: Capture a screenshot as evidence
+    timeout: 20
+    retry_count: 0

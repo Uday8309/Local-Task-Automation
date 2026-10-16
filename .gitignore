@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Local application data (database, logs, screenshots, workflow YAML)
+.app_data/
+
+# Streamlit console logs
+st_out.log
+st_err.log
+*.log
+
+# P0 diagnostic archive (one-off probes, not part of the app)
+_archive_p0/
+probe_src/
+probe_dst/
+check_new_line.txt
+new_line.txt
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+
+# Historical in-project snapshots (superseded by release checkpoints + git)
+.checkpoint_*/
