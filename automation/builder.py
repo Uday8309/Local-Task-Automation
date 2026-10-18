@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from .actions import BY_NAME as _ACTION_SPECS
 from .models import (
     ALLOWED_ACTIONS,
     BROWSER_ACTIONS,
@@ -41,124 +42,123 @@ _FIELD_TARGET = {"name": "target", "label": "Target", "kind": "text",
 _FIELD_VALUE = {"name": "value", "label": "Value", "kind": "text",
                 "required": True, "help": ""}
 
+# ---------------------------------------------------------------------------
+# Action catalog: which fields the visual editor renders per action.
+# kind: "text" | "textarea" | "select" | "number"
+#
+# Generated from the declarative registry (automation/actions.py) so the
+# catalog cannot drift from the validated action contracts. Presentational
+# details (labels, kinds, select options) live in _FIELD_PRESENTATION;
+# required-ness follows the validator-backed registry spec.
+# ---------------------------------------------------------------------------
+_FIELD_TARGET = {"name": "target", "label": "Target", "kind": "text",
+                 "required": True, "help": ""}
+_FIELD_VALUE = {"name": "value", "label": "Value", "kind": "text",
+                "required": True, "help": ""}
+
+# Per-action presentational overrides (label/kind/options/help shown in the
+# editor). "required" is NOT overridable here - it always follows the
+# registry spec, except the two documented builder-strictness cases
+# (rename_file + extract_text value) flagged explicitly below.
+_FIELD_PRESENTATION: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "open_url": {"url": {"label": "URL (http/https)",
+                         "help": "Only http:// and https:// are allowed."}},
+    "wait_for_download": {"value": {"label": "Destination folder",
+                                    "help": "Relative to the download directory."}},
+    "take_screenshot": {"target": {"label": "Screenshot name"}},
+    "verify_text": {"value": {"label": "Text that must be visible"}},
+    "verify_url": {"value": {"label": "URL fragment"}},
+    "copy_file": {"value": {"label": "Destination"}},
+    "move_file": {"value": {"label": "Destination"}},
+    "rename_file": {"value": {"label": "New name", "required": True}},
+    "extract_text": {"value": {"required": True}},
+    "read_csv": {"target": {"label": "CSV input path",
+                            "help": "Path inside an allowed directory."}},
+    "filter_rows": {"target": {"label": "CSV input path",
+                               "help": "Path inside an allowed directory."},
+                    "value": {"label": 'Filter, e.g. eq(Product, "Pen")',
+                              "help": 'eq/ne/gt/lt/ge/le, e.g. ge(Price, "20").'},
+                    "url": {"label": "Output CSV (optional)",
+                            "help": "Written only when provided."}},
+    "select_columns": {"target": {"label": "CSV input path",
+                                  "help": "Path inside an allowed directory."},
+                       "value": {"label": "Columns, e.g. select_columns(a, b)",
+                                 "help": "Column names to keep, e.g. select_columns(Product, Price)."},
+                       "url": {"label": "Output CSV (optional)",
+                               "help": "Written only when provided."}},
+    "calculate_summary": {"target": {"label": "CSV input path",
+                                     "help": "Path inside an allowed directory."},
+                          "value": {"label": "Summary, e.g. sum(Price)",
+                                    "help": "sum(column), avg(column) or count."}},
+    "write_csv": {"target": {"label": "Input source path",
+                             "help": "CSV whose rows are written out."},
+                  "value": {"label": "Output CSV path",
+                            "help": "Must not exist unless the step is approved as sensitive."}},
+    "desktop_move": {"target": {"label": "Coordinates 'x,y'",
+                                "help": "Screen coordinates; checked against the live screen at execution time."}},
+    "desktop_click": {"target": {"label": "Coordinates 'x,y'"},
+                      "value": {"label": "Button", "kind": "select",
+                                "options": ["", "left", "right"]}},
+    "desktop_double_click": {"target": {"label": "Coordinates 'x,y'"}},
+    "desktop_type": {"value": {"label": "Text to type", "kind": "textarea",
+                               "help": "Sensitive text (passwords, OTPs, card numbers) is rejected by the validator."}},
+    "desktop_press": {"value": {"label": "Key / combination",
+                                "help": "Allowlisted keys only, e.g. enter, ctrl+c. Win/Meta and system combos are rejected."}},
+    "desktop_wait": {"value": {"label": "Seconds (max 30)", "kind": "number"}},
+    "desktop_screenshot": {"target": {"label": "Screenshot name"}},
+    "desktop_verify_window": {"target": {"label": "Window title contains"}},
+}
+
+
+def _field_for(action: str, slot: str) -> Dict[str, Any]:
+    """Build one editor field dict for *action*/*slot* from the registry."""
+    spec = _ACTION_SPECS[action]
+    if slot == "target":
+        base = dict(_FIELD_TARGET)
+        # target_or_value means "either target or value" - each field is
+        # shown but not individually required; the pair jointly satisfies
+        # validation. This is an intentional improvement over the old
+        # hand-written catalog, which hid the value option entirely.
+        required = bool(spec.target_required) if not spec.target_or_value else False
+    elif slot == "value":
+        base = dict(_FIELD_VALUE)
+        required = bool(spec.value_required) if not spec.target_or_value else False
+    else:  # url slot
+        base = {"name": "url", "label": "URL", "kind": "text",
+                "required": False, "help": ""}
+        required = bool(spec.url_required)
+    overrides = _FIELD_PRESENTATION.get(action, {}).get(slot, {})
+    strict_required = overrides.get("required", None)
+    if strict_required is True:
+        # Documented builder-strictness only (rename_file, extract_text
+        # value): the editor demands a value the validator does not.
+        required = True
+    for key, val in overrides.items():
+        if key != "required":
+            base[key] = val
+    base["required"] = required
+    if spec.url_optional and slot == "url" and not base.get("help"):
+        base["help"] = "Written only when provided."
+    return base
+
+
+def _catalog_entry(action: str) -> List[Dict[str, Any]]:
+    """Field list for *action*: target?, value?, url? - in that order."""
+    spec = _ACTION_SPECS[action]
+    present = _FIELD_PRESENTATION.get(action, {})
+    fields: List[Dict[str, Any]] = []
+    if spec.target_required or spec.target_or_value or spec.target_optional \
+            or "target" in present:
+        fields.append(_field_for(action, "target"))
+    if spec.value_required or spec.target_or_value or "value" in present:
+        fields.append(_field_for(action, "value"))
+    if spec.url_required or spec.url_optional or "url" in present:
+        fields.append(_field_for(action, "url"))
+    return fields
+
+
 ACTION_CATALOG: Dict[str, List[Dict[str, Any]]] = {
-    # --- browser ----------------------------------------------------------
-    "open_url": [
-        {"name": "url", "label": "URL (http/https)", "kind": "text",
-         "required": True, "help": "Only http:// and https:// are allowed."},
-    ],
-    "click": [_FIELD_TARGET],
-    "fill": [_FIELD_TARGET, _FIELD_VALUE],
-    "select_option": [_FIELD_TARGET, _FIELD_VALUE],
-    "check": [_FIELD_TARGET],
-    "uncheck": [_FIELD_TARGET],
-    "wait_for_element": [_FIELD_TARGET],
-    "wait_for_download": [
-        {"name": "value", "label": "Destination folder", "kind": "text",
-         "required": False, "help": "Relative to the download directory."},
-    ],
-    "take_screenshot": [
-        {"name": "target", "label": "Screenshot name", "kind": "text",
-         "required": False, "help": ""},
-    ],
-    "verify_text": [
-        {"name": "value", "label": "Text that must be visible", "kind": "text",
-         "required": True, "help": ""},
-    ],
-    "verify_url": [
-        {"name": "value", "label": "URL fragment", "kind": "text",
-         "required": True, "help": ""},
-    ],
-    "extract_text": [_FIELD_TARGET, _FIELD_VALUE],
-    # --- file -------------------------------------------------------------
-    "create_folder": [_FIELD_TARGET],
-    "list_files": [_FIELD_TARGET],
-    "copy_file": [_FIELD_TARGET,
-                  {"name": "value", "label": "Destination", "kind": "text",
-                   "required": True, "help": ""}],
-    "move_file": [_FIELD_TARGET,
-                  {"name": "value", "label": "Destination", "kind": "text",
-                   "required": True, "help": ""}],
-    "rename_file": [_FIELD_TARGET,
-                    {"name": "value", "label": "New name", "kind": "text",
-                     "required": True, "help": ""}],
-    "verify_file_exists": [_FIELD_TARGET],
-    # --- csv ----------------------------------------------------------------
-    "read_csv": [
-        {"name": "target", "label": "CSV input path", "kind": "text",
-         "required": True, "help": "Path inside an allowed directory."},
-    ],
-    "filter_rows": [
-        {"name": "target", "label": "CSV input path", "kind": "text",
-         "required": True, "help": "Path inside an allowed directory."},
-        {"name": "value", "label": "Filter, e.g. eq(Product, \"Pen\")",
-         "kind": "text", "required": True,
-         "help": "eq/ne/gt/lt/ge/le, e.g. ge(Price, \"20\")."},
-        {"name": "url", "label": "Output CSV (optional)", "kind": "text",
-         "required": False, "help": "Written only when provided."},
-    ],
-    "select_columns": [
-        {"name": "target", "label": "CSV input path", "kind": "text",
-         "required": True, "help": "Path inside an allowed directory."},
-        {"name": "value", "label": "Columns, e.g. select_columns(a, b)",
-         "kind": "text", "required": True,
-         "help": "Column names to keep, e.g. select_columns(Product, Price)."},
-        {"name": "url", "label": "Output CSV (optional)", "kind": "text",
-         "required": False, "help": "Written only when provided."},
-    ],
-    "calculate_summary": [
-        {"name": "target", "label": "CSV input path", "kind": "text",
-         "required": True, "help": "Path inside an allowed directory."},
-        {"name": "value", "label": "Summary, e.g. sum(Price)",
-         "kind": "text", "required": True,
-         "help": "sum(column), avg(column) or count."},
-    ],
-    "write_csv": [
-        {"name": "target", "label": "Input source path", "kind": "text",
-         "required": True, "help": "CSV whose rows are written out."},
-        {"name": "value", "label": "Output CSV path", "kind": "text",
-         "required": True,
-         "help": "Must not exist unless the step is approved as sensitive."},
-    ],
-    # --- desktop ----------------------------------------------------------
-    "desktop_move": [
-        {"name": "target", "label": "Coordinates 'x,y'", "kind": "text",
-         "required": True, "help": "Screen coordinates; checked against the "
-                                   "live screen at execution time."},
-    ],
-    "desktop_click": [
-        {"name": "target", "label": "Coordinates 'x,y'", "kind": "text",
-         "required": True, "help": ""},
-        {"name": "value", "label": "Button", "kind": "select",
-         "required": False, "options": ["", "left", "right"], "help": ""},
-    ],
-    "desktop_double_click": [
-        {"name": "target", "label": "Coordinates 'x,y'", "kind": "text",
-         "required": True, "help": ""},
-    ],
-    "desktop_type": [
-        {"name": "value", "label": "Text to type", "kind": "textarea",
-         "required": True, "help": "Sensitive text (passwords, OTPs, card "
-                                   "numbers) is rejected by the validator."},
-    ],
-    "desktop_press": [
-        {"name": "value", "label": "Key / combination", "kind": "text",
-         "required": True, "help": "Allowlisted keys only, e.g. enter, "
-                                   "ctrl+c. Win/Meta and system combos are "
-                                   "rejected."},
-    ],
-    "desktop_wait": [
-        {"name": "value", "label": "Seconds (max 30)", "kind": "number",
-         "required": True, "help": ""},
-    ],
-    "desktop_screenshot": [
-        {"name": "target", "label": "Screenshot name", "kind": "text",
-         "required": False, "help": ""},
-    ],
-    "desktop_verify_window": [
-        {"name": "target", "label": "Window title contains", "kind": "text",
-         "required": True, "help": ""},
-    ],
+    name: _catalog_entry(name) for name in ALLOWED_ACTIONS
 }
 
 
