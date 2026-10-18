@@ -67,3 +67,47 @@ Coverage of the required scenarios:
 3. **Single-page playback**: popups are tolerated (main page keeps working) but steps inside new tabs are not executed.
 4. **One execution at a time** by design; concurrent starts are now safely rejected.
 5. **Workflow-level timeout** is checked between steps; an individual step may exceed the total slightly by at most its own timeout.
+
+## P1 Closure — Action Registry (additive, no validator migration)
+
+**Decision: close P1 as-is.** The action registry serves action
+definitions, builder catalog generation, and conformance checks. No
+validator integration is approved.
+
+**Completed steps (commits on `main`):**
+- Step 1 (`ae70c25`): added `automation/actions.py` — 31 frozen
+  `ActionSpec` (12 browser / 6 file / 5 csv / 8 desktop) — plus
+  `tests/test_action_registry.py` conformance tests. No consumers
+  migrated.
+- Step 3 (`a3c61bb`): migrated `automation/builder.py` to generate
+  `ACTION_CATALOG` from the registry. One intentional improvement:
+  `desktop_verify_window` now renders both target and value fields
+  (validator accepts either). Validator, runner, parser untouched.
+- Step 4 (`f3dccc0`): added `test_gap_cases_targeted_to_validator_semantics`
+  pinning alternate-field acceptance (`verify_text` target-only,
+  `verify_url` text-fragment) and bespoke rejections (desktop
+  coordinate range, desktop sensitive-text).
+
+**Why validator integration was rejected:** the validator accepts
+alternate-field forms (`verify_text` value-or-target, `verify_url`
+value-or-url-or-target, `desktop_verify_window` target-or-value) that
+the registry's single-field `required_fields()` cannot express. Any
+delegation would duplicate branching rather than unify it, risking
+false rejects on currently-valid steps, for zero new capability —
+conformance tests already assert the same equalities without touching
+the validator. Bespoke rules (URL schemes, selector grammar,
+coordinates, key allowlist, credential scan, extra-approval,
+timeout/retry, `requires_manual`) are excluded by design.
+
+**Test evidence:** Full suite: 416 passed in the previously executed
+run; not rerun for this closure. Baseline tag `v1.0` remains at
+`b841d5f`.
+
+**Remaining release-readiness gaps (accepted, non-blocking):**
+- Live 9-page Streamlit smoke: no in-tree runnable script
+  (AppTests only; historical manual runs).
+- Real desktop mouse/keyboard: mocked-only by design, never
+  exercised live.
+
+**Authorization scope of this note: none.** This note authorizes no
+implementation, staging, commit, or tag change.
