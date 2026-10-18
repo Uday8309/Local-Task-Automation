@@ -79,6 +79,28 @@ def test_selector_validation():
     assert validate_selector("role=")[0] is False
 
 
+def test_gap_cases_targeted_to_validator_semantics():
+    from automation.models import Step
+
+    # verify_text: target-only acceptance (validator accepts value OR target)
+    assert validate_step(Step(step_id="s1", action="verify_text",
+                              target='role="heading"')) == []
+
+    # verify_url: text-fragment value acceptance (validator accepts value)
+    assert validate_step(Step(step_id="s2", action="verify_url",
+                              value="example")) == []
+
+    # Out-of-range desktop coordinates rejection (validate_desktop_step)
+    bad_coords = Step(step_id="s3", action="desktop_move",
+                      target="10001,10001", retry_count=0)
+    assert any("outside the allowed range" in e for e in validate_step(bad_coords))
+
+    # Sensitive desktop_type content rejection (validate_desktop_step)
+    sensitive = Step(step_id="s4", action="desktop_type",
+                     value="password", description="type password")
+    assert any("desktop typing must never handle sensitive" in e for e in validate_step(sensitive))
+
+
 def test_file_action_requires_paths():
     step = Step(step_id="s1", action="copy_file", target="a.txt")
     assert any("destination" in e for e in validate_step(step))
