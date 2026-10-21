@@ -223,6 +223,7 @@ class SchedulerService:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._deferred: Dict[str, int] = {}
+        self._recovered_occurrences: Set[str] = set()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -248,6 +249,44 @@ class SchedulerService:
         """True while the scheduler thread is alive."""
         return self._thread is not None and self._thread.is_alive()
 
+    def _fire_recovered_run(self, schedule: "Schedule") -> Optional[str]:
+        """Fire a single recovered run for *schedule* through the runner.
+
+        Returns the execution_id if the run was started successfully,
+        or None if the run was blocked (e.g. sensitive/desktop gate).
+        """
+        # Re‑validate workflow before firing
+        wf = self.db.get_workflow(schedule.workflow_id)
+        if not wf:
+            return None
+
+        # Sensitive‑step gate (A3)
+        if wf.sensitive_steps:
+            schedule.enabled = False
+            schedule.status = SCHEDULE_DISABLED
+            self.db.save_schedule(schedule.to_dict())
+            return None
+
+        # Desktop‑action gate (A3)
+        if wf.desktop_steps:
+            schedule.enabled = False
+            schedule.status = SCHEDULE_DISABLED
+            self.db.save_schedule(schedule.to_dict())
+            return None
+
+        # Per-schedule permitted execution options.
+        run_settings = self.settings_provider()
+        options = schedule.options or {}
+        if "headless" in options:
+            run_settings.headless = bool(options["headless"])
+
+        try:
+            execution_id = self.runner.start(workflow=wf, settings=run_settings, db=self.db)
+            return execution_id
+        except ValueError:
+            # Runner busy or another execution guard – treat as blocked
+            return None
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -260,9 +299,115 @@ class SchedulerService:
     # Startup recovery
     # ------------------------------------------------------------------
     def _recover_stale_runs(self) -> None:
-        """Mark runs left 'running' by a crash/restart as interrupted."""
+        """Mark runs left 'running' by a crash/restart as interrupted.
+
+        Also reload enabled schedules from the DB and apply the
+        60‑minute missed‑run grace period so that due occurrences are
+        caught up once on service restart.
+        """
+        # --- Mark stale runs as interrupted ---------------------------------
         for run in self.db.list_schedule_runs(limit=200):
-            if run["status"] == "running":
+            if run.get("status") == "running":
+                # Update the existing run's status to interrupted
+                self.db.update_schedule_run(
+                    run["schedule_run_id"],
+                    status="interrupted",
+                    actual_end=self.clock().isoformat(timespec="minutes"),
+                    message="Application stopped",
+                )
+
+        # --- Reload enabled schedules and apply missed-run policy ------------
+        now = self.clock()
+        grace_cutoff = now - timedelta(minutes=MISSED_GRACE_MINUTES)
+
+        for row in self.db.list_schedules():
+            schedule = Schedule.from_dict(row)
+
+            # Skip disabled / non‑active schedules
+            if not schedule.enabled or schedule.status != SCHEDULE_ACTIVE:
+                continue
+
+            # If next_run_at is empty or invalid, do not auto‑execute –
+            # log and move on (the scheduler will recompute next run on tick)
+            if not schedule.next_run_at:
+                continue
+
+            try:
+                next_dt = datetime.fromisoformat(schedule.next_run_at)
+            except Exception:
+                # Malformed timestamp – skip safely
+                continue
+
+            # Determine if this occurrence is within the grace window
+            if next_dt >= grace_cutoff and next_dt <= now:
+                # Grace‑window: schedule is due but not yet old enough to mark missed.
+                # Check for duplicate: an occurrence is identified by
+                # (schedule_id, next_run_at rounded to minute).
+                occ_key = f"{schedule.schedule_id}:{schedule.next_run_at}"
+                if occ_key in self._recovered_occurrences:
+                    continue  # already handled this exact occurrence
+                self._recovered_occurrences.add(occ_key)
+
+                # Re‑validate workflow before firing
+                wf = self.db.get_workflow(schedule.workflow_id)
+                if not wf or wf.sensitive_steps:
+                    schedule.enabled = False
+                    schedule.status = SCHEDULE_DISABLED
+                    self.db.save_schedule(schedule.to_dict())
+                    continue
+
+                # Fire the run through the existing path (runner will validate
+                # approval gates, desktop blocking, overlap prevention, etc.)
+                try:
+                    execution_id = self._fire_recovered_run(schedule)
+                    if execution_id:
+                        # Record the recovery run in history
+                        self.db.record_schedule_run({
+                            "schedule_run_id": new_id("srun_"),
+                            "schedule_id": schedule.schedule_id,
+                            "workflow_id": schedule.workflow_id,
+                            "planned_time": schedule.next_run_at,
+                            "actual_start": now.isoformat(timespec="minutes"),
+                            "actual_end": "",
+                            "status": "success",
+                            "execution_id": execution_id,
+                            "message": "Recovered on restart",
+                        })
+                        # Advance the schedule so the next occurrence is computed
+                        schedule.compute_next()
+                        self.db.save_schedule(schedule.to_dict())
+                except Exception as exc:
+                    # Log the failure but do not crash the restart path
+                    self.db.record_schedule_run({
+                        "schedule_run_id": new_id("srun_"),
+                        "schedule_id": schedule.schedule_id,
+                        "workflow_id": schedule.workflow_id,
+                        "planned_time": schedule.next_run_at,
+                        "actual_start": now.isoformat(timespec="minutes"),
+                        "actual_end": self.clock().isoformat(timespec="minutes"),
+                        "status": "failed",
+                        "execution_id": "",
+                        "message": f"Recovery run failed: {exc}",
+                    })
+            elif next_dt < grace_cutoff:
+                # Older than grace window – mark as missed and advance per kind
+                schedule.status = "missed"
+                # Record the missed run
+                self.db.record_schedule_run({
+                    "schedule_run_id": new_id("srun_"),
+                    "schedule_id": schedule.schedule_id,
+                    "workflow_id": schedule.workflow_id,
+                    "planned_time": schedule.next_run_at,
+                    "actual_start": now.isoformat(timespec="minutes"),
+                    "actual_end": self.clock().isoformat(timespec="minutes"),
+                    "status": "missed",
+                    "execution_id": "",
+                    "message": "Missed beyond grace period",
+                })
+                # Advance the schedule according to its kind (same logic as _loop)
+                schedule.compute_next()
+                self.db.save_schedule(schedule.to_dict())
+            if row.get("status") == "running" if isinstance(row, dict) else False:
                 self.db.update_schedule_run(
                     run["schedule_run_id"],
                     status="interrupted",
