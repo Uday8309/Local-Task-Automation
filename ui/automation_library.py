@@ -5,8 +5,21 @@ from __future__ import annotations
 import streamlit as st
 
 from automation.database import Database
-from automation.export_import import detect_sensitive_values, export_workflow
-from automation.models import Workflow, new_id, now_iso
+from automation.export_import import (
+    WorkflowImportError,
+    _validate_zip_package,
+    detect_sensitive_values,
+    export_workflow,
+    import_workflow,
+)
+from automation.models import (
+    CSV_ACTIONS,
+    DESKTOP_ACTIONS,
+    FILE_ACTIONS,
+    Workflow,
+    new_id,
+    now_iso,
+)
 from automation.runner import RUNNER_SERVICE
 from automation.settings_store import Settings
 
@@ -14,6 +27,163 @@ from automation.settings_store import Settings
 def render(db: Database, settings: Settings) -> None:
     """Render the automation library page."""
     st.title("🗂️ Automation library")
+
+    # ------------------------------------------------------------------
+    # Import section (page-level, works with or without existing workflows)
+    # ------------------------------------------------------------------
+    st.divider()
+    st.subheader("⬆️ Import workflow")
+    import_file = st.file_uploader(
+        "Import a workflow ZIP", type=[".zip"], key="import_uploader"
+    )
+
+    # Detect file change / clear
+    prev_file_name = st.session_state.get("import_file_name")
+    current_file_name = import_file.name if import_file is not None else None
+
+    if import_file is None:
+        # File cleared - reset all import state
+        for key in (
+            "import_preview",
+            "import_errors",
+            "import_file_name",
+            "import_zip_bytes",
+            "import_confirm_sensitive",
+        ):
+            st.session_state.pop(key, None)
+    elif current_file_name != prev_file_name:
+        # New file uploaded
+        st.session_state["import_file_name"] = current_file_name
+        zip_bytes = import_file.read()
+        st.session_state["import_zip_bytes"] = zip_bytes
+
+        # Validate for preview (no persistence)
+        try:
+            workflow, manifest, sensitive_findings = _validate_zip_package(
+                zip_bytes
+            )
+            st.session_state["import_preview"] = {
+                "workflow": workflow,
+                "manifest": manifest,
+                "sensitive_findings": sensitive_findings,
+            }
+            st.session_state.pop("import_errors", None)
+        except WorkflowImportError as exc:
+            st.session_state["import_errors"] = [str(exc)]
+            st.session_state.pop("import_preview", None)
+
+    # Show success if just imported
+    if st.session_state.get("import_success"):
+        st.success(
+            f"Imported **{st.session_state['import_success']}** successfully."
+        )
+        st.session_state.pop("import_success", None)
+
+    # Render preview / errors
+    preview = st.session_state.get("import_preview")
+    errors = st.session_state.get("import_errors")
+
+    if errors:
+        for err in errors:
+            st.error(err)
+
+    if preview:
+        wf = preview["workflow"]
+        sensitive_findings = preview["sensitive_findings"]
+
+        st.markdown(f"### {wf.name}")
+        st.caption(wf.description or "No description")
+        st.caption(f"{len(wf.steps)} steps · v{wf.version}")
+
+        actions = sorted({s.action for s in wf.steps})
+        st.caption(f"Actions: {', '.join(actions)}")
+
+        file_csv = sum(
+            1
+            for s in wf.steps
+            if s.action in FILE_ACTIONS or s.action in CSV_ACTIONS
+        )
+        desktop = sum(1 for s in wf.steps if s.action in DESKTOP_ACTIONS)
+        if file_csv or desktop:
+            st.warning(
+                f"⚠️ {file_csv} file/CSV step(s) and {desktop} desktop "
+                "step(s) may reference machine-specific paths."
+            )
+
+        if sensitive_findings:
+            fields = ", ".join(
+                f"{f['step_id']}.{f['field']}" for f in sensitive_findings
+            )
+            st.warning(
+                f"⚠️ May contain credentials or private tokens in: {fields}. "
+                "Values are imported as-is and are not masked."
+            )
+            confirm_sensitive = st.checkbox(
+                "I understand sensitive values will be imported as-is",
+                key="import_confirm_sensitive",
+            )
+        else:
+            confirm_sensitive = False
+
+        # Name collision check (read-only)
+        name_collision = None
+        for existing in db.list_workflows():
+            if (
+                existing.workflow_id != wf.workflow_id
+                and existing.name == wf.name
+            ):
+                name_collision = existing
+                break
+
+        if name_collision:
+            st.info(
+                f"A workflow named '{wf.name}' already exists "
+                f"(ID: {name_collision.workflow_id}). "
+                "Imported as a distinct workflow."
+            )
+
+        # Confirm or block
+        can_confirm = not (sensitive_findings and not confirm_sensitive)
+
+        col1, col2 = st.columns([1, 4])
+        if col1.button(
+            "Confirm import",
+            key="import_confirm_btn",
+            type="primary",
+            disabled=not can_confirm,
+        ):
+            try:
+                imported, import_warnings = import_workflow(
+                    st.session_state["import_zip_bytes"],
+                    db,
+                    confirm_sensitive=True,
+                )
+                # Clear preview state
+                for key in (
+                    "import_preview",
+                    "import_errors",
+                    "import_file_name",
+                    "import_zip_bytes",
+                    "import_confirm_sensitive",
+                ):
+                    st.session_state.pop(key, None)
+                for w in import_warnings:
+                    st.info(w)
+                st.session_state["import_success"] = imported.name
+                st.rerun()
+            except WorkflowImportError as exc:
+                st.session_state["import_errors"] = [str(exc)]
+                st.rerun()
+        if col2.button("Cancel", key="import_cancel_btn"):
+            for key in (
+                "import_preview",
+                "import_errors",
+                "import_file_name",
+                "import_zip_bytes",
+                "import_confirm_sensitive",
+            ):
+                st.session_state.pop(key, None)
+            st.rerun()
 
     workflows = db.list_workflows()
     if not workflows:
