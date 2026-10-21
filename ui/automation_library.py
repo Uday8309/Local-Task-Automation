@@ -5,6 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from automation.database import Database
+from automation.export_import import detect_sensitive_values, export_workflow
 from automation.models import Workflow, new_id, now_iso
 from automation.runner import RUNNER_SERVICE
 from automation.settings_store import Settings
@@ -69,7 +70,7 @@ def _workflow_card(wf: Workflow, last, db: Database) -> None:
         c1.caption(wf.description or "No description")
         c1.caption(f"{status_text} · {len(wf.steps)} steps · v{wf.version}")
 
-        b1, b2, b3, b4 = c2.columns(4)
+        b1, b2, b3, b4, b5 = c2.columns(5)
         if b1.button("▶️", key=f"run_{wf.workflow_id}", help="Run"):
             st.session_state.run_workflow_id = wf.workflow_id
             st.session_state.nav_request = "Execution Monitor"
@@ -90,6 +91,12 @@ def _workflow_card(wf: Workflow, last, db: Database) -> None:
             st.rerun()
         if b4.button("🗑️", key=f"delui_{wf.workflow_id}", help="Delete"):
             st.session_state.confirm_delete = wf.workflow_id
+        if b5.button("⬇️", key=f"exp_{wf.workflow_id}", help="Export"):
+            zip_bytes = export_workflow(wf)
+            warnings = detect_sensitive_values(wf)
+            st.session_state[f"export_zip_{wf.workflow_id}"] = zip_bytes
+            st.session_state[f"export_warn_{wf.workflow_id}"] = warnings
+            st.rerun()
 
     confirm = st.session_state.get("confirm_delete")
     if confirm == wf.workflow_id:
@@ -105,3 +112,26 @@ def _workflow_card(wf: Workflow, last, db: Database) -> None:
             if d2.button("Cancel", key=f"delno_{wf.workflow_id}"):
                 st.session_state.pop("confirm_delete", None)
                 st.rerun()
+
+    # Pending export UI: rendered once after clicking Export, then cleared.
+    pending_zip = st.session_state.pop(f"export_zip_{wf.workflow_id}", None)
+    if pending_zip is not None:
+        warnings = st.session_state.pop(f"export_warn_{wf.workflow_id}", [])
+        if warnings:
+            fields = ", ".join(f"{f['step_id']}.{f['field']}" for f in warnings)
+            st.warning(
+                f"⚠️ **{wf.name}** may contain credentials or private tokens "
+                f"in: {fields}. Values are exported as-is and are not masked. "
+                "Only share with trusted recipients."
+            )
+        safe_name = "".join(
+            c for c in wf.name if c.isalnum() or c in "-_ "
+        )[:60].strip()
+        file_name = f"{safe_name or 'workflow'}__{wf.workflow_id}.zip"
+        st.download_button(
+            label=f"⬇️ Download {wf.name}.zip",
+            data=pending_zip,
+            file_name=file_name,
+            mime="application/zip",
+            key=f"expdbtn_{wf.workflow_id}",
+        )
