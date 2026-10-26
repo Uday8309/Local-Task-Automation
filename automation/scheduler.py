@@ -307,7 +307,7 @@ class SchedulerService:
         """
         # --- Mark stale runs as interrupted ---------------------------------
         for run in self.db.list_schedule_runs(limit=200):
-            if run.get("status") == "running":
+            if isinstance(run, dict) and run.get("status") == "running":
                 # Update the existing run's status to interrupted
                 self.db.update_schedule_run(
                     run["schedule_run_id"],
@@ -407,7 +407,7 @@ class SchedulerService:
                 # Advance the schedule according to its kind (same logic as _loop)
                 schedule.compute_next()
                 self.db.save_schedule(schedule.to_dict())
-            if row.get("status") == "running" if isinstance(row, dict) else False:
+            if isinstance(row, dict) and row.get("status") == "running":
                 self.db.update_schedule_run(
                     run["schedule_run_id"],
                     status="interrupted",

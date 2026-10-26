@@ -9,6 +9,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from unittest.mock import patch
+
 import pytest
 
 from automation.database import Database
@@ -486,3 +488,21 @@ def test_local_timezone_falls_back_to_host_zone(db):
     assert nxt.utcoffset().total_seconds() == 5.5 * 3600
     assert (nxt.hour, nxt.minute) == (9, 0)
 
+
+# ---------------------------------------------------------------------------
+# Recovery guard tests
+# ---------------------------------------------------------------------------
+
+def test_recovery_guard_handles_non_dict_inputs(db: Database, settings: Settings) -> None:
+    """Verify the isinstance guard in _recover_stale_runs prevents crashes when
+    non-dict values are returned from list_schedule_runs().
+    """
+    runner = FakeRunner()
+    schedule = _schedule()
+    service = _service(db, runner, schedule)
+    # Patch list_schedule_runs to return non-dict values that would crash without the guard.
+    with patch.object(service.db, 'list_schedule_runs', return_value=["not_a_dict", 42, None]):
+        service._recover_stale_runs()
+    # Verify completion without raising – the isinstance(run, dict) guard at line 310
+    # in _recover_stale_runs() naturally handles non-dict rows by skipping them.
+    assert True
