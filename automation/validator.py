@@ -153,14 +153,11 @@ def classify_step_risk(step: Step) -> str:
         ):
             return "navigation URL indicates a potentially state-changing operation"
 
-    context = " ".join(
-        (step.description, step.target, step.value, step.url)
-    ).lower()
-    if any(
-        re.search(rf"\b{re.escape(word)}\b", context)
-        for word in SENSITIVE_KEYWORDS
-    ):
-        return "step details indicate a potentially sensitive operation"
+    # Text used only for verification or observation must not become an
+    # approval request merely because it contains a business word such as
+    # "order" (for example, verifying the "Order confirmed" banner). Mutating
+    # actions are covered by the action rules above; navigation is covered by
+    # its normalized URL check.
     return ""
 
 
