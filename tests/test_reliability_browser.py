@@ -65,11 +65,13 @@ def test_full_form_flow_succeeds(site, browser_settings, db):
         "form_flow",
         Step(step_id="s1", action="open_url", url=site.url("/form"), timeout=20),
         Step(step_id="s2", action="fill", target='label="Full name"',
-             value="Ada Lovelace"),
+             value="Ada Lovelace", sensitive=True),
         Step(step_id="s3", action="select_option", target='label="Color"',
-             value="blue"),
-        Step(step_id="s4", action="check", target='label="I agree to the terms"'),
-        Step(step_id="s5", action="click", target='role=button[name="Place order"]'),
+             value="blue", sensitive=True),
+        Step(step_id="s4", action="check", target='label="I agree to the terms"',
+             sensitive=True),
+        Step(step_id="s5", action="click", target='role=button[name="Place order"]',
+             sensitive=True),
         Step(step_id="s6", action="verify_text", value="Order confirmed successfully",
              timeout=10),
         Step(step_id="s7", action="verify_url", value="/thanks", timeout=5),
@@ -83,8 +85,10 @@ def test_invalid_input_verification_step(site, browser_settings, db):
     wf = _wf(
         "invalid_input",
         Step(step_id="s1", action="open_url", url=site.url("/invalid"), timeout=20),
-        Step(step_id="s2", action="fill", target='label="Email"', value="not-an-email"),
-        Step(step_id="s3", action="click", target='role=button[name="Register"]'),
+        Step(step_id="s2", action="fill", target='label="Email"', value="not-an-email",
+             sensitive=True),
+        Step(step_id="s3", action="click", target='role=button[name="Register"]',
+             sensitive=True),
         Step(step_id="s4", action="verify_text", value="Error: invalid email",
              timeout=10),
     )
@@ -138,9 +142,10 @@ def test_successful_download_saves_and_verifies(site, browser_settings, db):
     wf = _wf(
         "download_ok",
         Step(step_id="s1", action="open_url", url=site.url("/thanks"), timeout=20),
-        Step(step_id="s2", action="click", target='role=link[name="Download the report"]'),
+        Step(step_id="s2", action="click", target='role=link[name="Download the report"]',
+             sensitive=True),
         Step(step_id="s3", action="wait_for_download", value="reports",
-             timeout=15, retry_count=0),
+             timeout=15, retry_count=0, sensitive=True),
         Step(step_id="s4", action="verify_file_exists", target="reports/report.csv"),
     )
     status, state = _execute(wf, browser_settings, db, "exec_dl_ok")
@@ -171,7 +176,7 @@ def test_changed_selector_accessible_role_still_works(site, browser_settings, db
     wf = _wf(
         "changed_ok",
         Step(step_id="s1", action="open_url", url=site.url("/changed"), timeout=20),
-        Step(step_id="s2", action="click", target="testid=stable-target"),
+        Step(step_id="s2", action="click", target="testid=stable-target", sensitive=True),
         Step(step_id="s3", action="verify_text", value="clicked", timeout=5),
     )
     status, state = _execute(wf, browser_settings, db, "exec_changed")
@@ -184,7 +189,7 @@ def test_changed_selector_raw_id_fails_cleanly(site, browser_settings, db):
         "changed_bad",
         Step(step_id="s1", action="open_url", url=site.url("/changed"), timeout=20),
         Step(step_id="s2", action="click", target="css=#target-does-not-exist",
-             timeout=2, retry_count=0),
+             timeout=2, retry_count=0, sensitive=True),
     )
     status, state = _execute(wf, browser_settings, db, "exec_changed_bad")
     assert status == "failed"
@@ -198,7 +203,8 @@ def test_popup_click_keeps_main_page_usable(site, browser_settings, db):
     wf = _wf(
         "popup",
         Step(step_id="s1", action="open_url", url=site.url("/popup"), timeout=20),
-        Step(step_id="s2", action="click", target="css=#open", timeout=5),
+        Step(step_id="s2", action="click", target="css=#open", timeout=5,
+             sensitive=True),
         Step(step_id="s3", action="verify_text", value="Popup page", timeout=5),
     )
     status, state = _execute(wf, browser_settings, db, "exec_popup")
