@@ -152,6 +152,8 @@ def _action_to_step(action: CapturedAction, index: int) -> Tuple[Step, Optional[
             return step, f"Captured URL is not allowed: {why}"
         step.action = "open_url"
         step.url = action.page_url
+        if classify_step_risk(step):
+            step.sensitive = True
         return step, None
 
     if action.kind == "download":
@@ -161,6 +163,8 @@ def _action_to_step(action: CapturedAction, index: int) -> Tuple[Step, Optional[
         step.expected_result = "Download completed"
         if action.text:
             step.description = f"{description} (expected file: {action.text})"
+        if classify_step_risk(step):
+            step.sensitive = True
         return step, None
 
     if action.kind == "submit":
@@ -170,6 +174,8 @@ def _action_to_step(action: CapturedAction, index: int) -> Tuple[Step, Optional[
                 return step, why
             step.action = "click"
             step.target = locator
+            if classify_step_risk(step):
+                step.sensitive = True
             if why:
                 return step, why
             return step, None
