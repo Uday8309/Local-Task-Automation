@@ -57,6 +57,29 @@ def _execute(workflow, settings, db, execution_id):
     return runner.run(), state
 
 
+def _execute_with_approval(workflow, settings, db, execution_id, approvals):
+    """Run a workflow and approve each action-gated step as a test operator."""
+    state = runner_mod.RunState(execution_id, workflow)
+    logger = ExecutionLogger(execution_id, settings.logs_dir, save_to_file=False)
+    logger.on_line = state.append_log
+    db.create_execution(execution_id, workflow.workflow_id, workflow.name,
+                        len(workflow.steps))
+    runner = WorkflowRunner(workflow, settings, db, state, logger)
+    outcomes = []
+    thread = threading.Thread(target=lambda: outcomes.append(runner.run()), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 60
+    while thread.is_alive() and time.monotonic() < deadline:
+        snapshot = state.snapshot()
+        if snapshot["status"] == "awaiting_approval":
+            approvals["count"] += 1
+            state.give_approval(snapshot["execution_id"],
+                                snapshot["approval_request_id"], True)
+        thread.join(timeout=0.05)
+    assert not thread.is_alive(), "Approval-gated workflow did not finish."
+    return outcomes[0] if outcomes else state.status, state
+
+
 # ---------------------------------------------------------------------------
 # Normal navigation, forms and verification
 # ---------------------------------------------------------------------------
@@ -275,8 +298,12 @@ def test_recorded_workflow_replays_on_local_site(site, browser_settings, db):
     result = build_parse_result(actions, "Recorded flow", "reliability test")
     workflow = result.workflow
     assert validate_workflow(workflow) == []
-    status, state = _execute(workflow, browser_settings, db, "exec_recorded")
-    assert status == "success", state.error
+    approvals = {"count": 0}
+    result, state = _execute_with_approval(
+        workflow, browser_settings, db, "exec_recorded", approvals
+    )
+    assert result == "success", state.error
+    assert approvals["count"] >= 1
 
 
 def test_verify_text_matches_visible_text(site, browser_settings, db):
