@@ -231,7 +231,8 @@ def test_e2e_values_never_persist_in_plain_text(hsite, he2e, db) -> None:
     wf = Workflow(workflow_id="wf_red", name="redact", timeout=60, steps=[
         Step(step_id="s1", action="open_url", url=hsite.url("/form")),
         Step(step_id="s2", action="fill",
-             target='role=textbox[name="Full name"]', value=secret),
+             target='role=textbox[name="Full name"]', value=secret,
+             sensitive=True),
     ])
     assert validate_workflow(wf) == []
     execution_id = new_id("exec_")
