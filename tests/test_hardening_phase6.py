@@ -292,8 +292,16 @@ def test_scheduler_deleted_workflow_records_failed_run(db, settings) -> None:
 def test_scheduler_failed_and_blocked_runs_recorded(db, settings) -> None:
     """Failed validation and sensitive blocks leave history rows."""
     bad = _wf("wf_bad")
+    # Insert a deliberately invalid legacy row directly so the scheduler can
+    # verify its defensive validation path; normal saves reject this workflow.
     bad.steps[0].action = "not_a_real_action"
-    db.save_workflow(bad)
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, name, description, version, "
+            "yaml_content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (bad.workflow_id, bad.name, bad.description, bad.version,
+             bad.to_yaml(), bad.created_at, bad.updated_at),
+        )
     locked = _wf("wf_locked")
     locked.steps[0].sensitive = True
     db.save_workflow(locked)
