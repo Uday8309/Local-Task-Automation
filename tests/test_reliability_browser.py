@@ -192,11 +192,15 @@ def test_failed_download_reports_failure(site, browser_settings, db):
     wf = _wf(
         "download_bad",
         Step(step_id="s1", action="open_url", url=site.url("/thanks"), timeout=20),
-        Step(step_id="s2", action="click", target='role=link[name="Broken download"]'),
+        Step(step_id="s2", action="click", target='role=link[name="Broken download"]',
+             sensitive=True),
         Step(step_id="s3", action="wait_for_download", value="broken",
-             timeout=10, retry_count=0),
+             timeout=10, retry_count=0, sensitive=True),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_dl_bad")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_dl_bad", approvals
+    )
     # The truncated download must surface as a failure, never as success.
     assert status == "failed"
     assert state.error
