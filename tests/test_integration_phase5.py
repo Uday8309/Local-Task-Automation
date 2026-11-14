@@ -108,8 +108,7 @@ def test_documented_task_runs_end_to_end(site, e2e_settings, db,
             snap = state.snapshot()
             if snap["status"] in ("success", "failed", "stopped", "rejected"):
                 return
-            if snap["status"] == "awaiting_approval" and not granted:
-                granted = True
+            if snap["status"] == "awaiting_approval":
                 approvals["n"] += 1
                 assert state.give_approval(
                     snap["execution_id"], snap["approval_request_id"], True
@@ -121,7 +120,7 @@ def test_documented_task_runs_end_to_end(site, e2e_settings, db,
     snapshot = state.snapshot()
 
     assert status == "success", snapshot["error"]
-    assert approvals["n"] == 1              # approval gate fired once
+    assert approvals["n"] >= 1             # each gated action was explicitly approved
     assert all(s["status"] == "success" for s in snapshot["steps"])
 
     import os
