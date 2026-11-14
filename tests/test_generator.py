@@ -217,7 +217,24 @@ def test_recorded_workflow_runs_on_existing_runner(settings, db, monkeypatch):
     state = runner_mod.RunState("exec_compat", wf)
     logger = ExecutionLogger("exec_compat", settings.logs_dir, save_to_file=False)
     db.create_execution("exec_compat", wf.workflow_id, wf.name, len(wf.steps))
-    status = WorkflowRunner(wf, settings, db, state, logger).run()
-    assert status == "success"
+    runner = WorkflowRunner(wf, settings, db, state, logger)
+    import threading
+    outcomes: list[str] = []
+    thread = threading.Thread(target=lambda: outcomes.append(runner.run()), daemon=True)
+    thread.start()
+    import time
+    deadline = time.monotonic() + 30
+    approvals = 0
+    while thread.is_alive() and time.monotonic() < deadline:
+        snapshot = state.snapshot()
+        if snapshot["status"] == "awaiting_approval":
+            approvals += 1
+            state.give_approval(snapshot["execution_id"],
+                                snapshot["approval_request_id"], True)
+        thread.join(timeout=0.05)
+    assert not thread.is_alive(), "Generated workflow did not finish."
+    assert outcomes and outcomes[0] == "success"
+    assert approvals >= 1
+    assert db.get_execution("exec_compat")["status"] == "success"
     assert db.get_execution("exec_compat")["status"] == "success"
 
