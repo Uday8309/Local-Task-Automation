@@ -308,4 +308,5 @@ def test_actual_app_routes_create_and_edit_as_distinct_modes(
         assert next(x.value for x in at.text_input if x.label == "Automation name") == ""
         assert at.session_state.get("parse_result") is None
     finally:
+        app._start_scheduler_once.clear()
         app.get_database.clear()
