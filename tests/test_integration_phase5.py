@@ -163,7 +163,27 @@ def test_file_operations_sandboxed_end_to_end(e2e_settings, db,
         Step(step_id="s2", action="create_folder",
              target=str(outside / "escape"), sensitive=True),
     ])
-    status, state = _execute(wf, e2e_settings, db, "exec_files")
+    state = runner_mod.RunState("exec_files", wf)
+    logger = ExecutionLogger("exec_files", e2e_settings.logs_dir,
+                             save_to_file=False)
+    logger.on_line = state.append_log
+    db.create_execution("exec_files", wf.workflow_id, wf.name, len(wf.steps))
+    runner = WorkflowRunner(wf, e2e_settings, db, state, logger)
+    run_result: list[str] = []
+    import threading
+    thread = threading.Thread(target=lambda: run_result.append(runner.run()),
+                              daemon=True)
+    thread.start()
+    import time
+    deadline = time.monotonic() + 20
+    while thread.is_alive() and time.monotonic() < deadline:
+        snapshot = state.snapshot()
+        if snapshot["status"] == "awaiting_approval":
+            state.give_approval(snapshot["execution_id"],
+                                snapshot["approval_request_id"], True)
+        thread.join(timeout=0.05)
+    assert not thread.is_alive(), "File workflow did not finish."
+    status = run_result[0] if run_result else state.status
     assert status == "failed"                       # step 2 blocked
     import os
     assert os.path.isdir(str(allowed_dir / "inbox"))  # step 1 succeeded
