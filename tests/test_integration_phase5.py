@@ -139,7 +139,27 @@ def test_failure_is_reported_accurately_end_to_end(site, e2e_settings, db):
              target='role=button[name="Does Not Exist"]', timeout=5,
              retry_count=0, sensitive=True),
     ])
-    status, state = _execute(wf, e2e_settings, db, "exec_fail")
+    import threading
+    state = runner_mod.RunState("exec_fail", wf)
+    logger = ExecutionLogger("exec_fail", e2e_settings.logs_dir,
+                             save_to_file=False)
+    logger.on_line = state.append_log
+    db.create_execution("exec_fail", wf.workflow_id, wf.name, len(wf.steps))
+    runner = WorkflowRunner(wf, e2e_settings, db, state, logger)
+    run_result: list[str] = []
+    thread = threading.Thread(target=lambda: run_result.append(runner.run()),
+                              daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while thread.is_alive() and time.monotonic() < deadline:
+        approval = state.snapshot()
+        if approval["status"] == "awaiting_approval":
+            state.give_approval(approval["execution_id"],
+                                approval["approval_request_id"], True)
+        thread.join(timeout=0.05)
+    assert not thread.is_alive(), "Failure-path workflow did not finish."
+    assert run_result
+    status = run_result[0]
     assert status == "failed"
     snapshot = state.snapshot()
     assert snapshot["steps"][1]["status"] == "failed"
