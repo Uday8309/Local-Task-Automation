@@ -126,8 +126,9 @@ def classify_step_risk(step: Step) -> str:
     """Return why a step requires approval, or an empty string if low risk.
 
     Action-level rules cover operations whose effects cannot be established
-    safely from workflow-authored descriptions. Navigation remains unflagged
-    unless its URL components or step details contain a clear mutation
+    safely from workflow-authored descriptions. Read-only verification and
+    observation actions are not classified from their displayed text alone.
+    Navigation is flagged when URL components contain a clear mutation
     indicator. URL indicators are conservative signals, not a way to prove a
     destination is safe: a site can mutate state on an ordinary-looking URL.
     """
