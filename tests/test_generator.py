@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 from automation.database import Database
 from automation.generator import _stable_id, build_parse_result, generate_locator
 from automation.recorder import CapturedAction
