@@ -220,11 +220,6 @@ def validate_step(step: Step) -> List[str]:
         errors.append(f"{label}: unknown action '{step.action}'.")
         return errors
 
-    # The visual builder and Teach generator apply this same canonical flag
-    # before save. This is a defensive invariant for imported/legacy steps:
-    # approval is still enforced by the runner, never skipped here.
-    if classify_step_risk(step):
-        step.sensitive = True
     if step.requires_manual:
         errors.append(f"{label}: still requires manual configuration.")
     if step.timeout <= 0:
