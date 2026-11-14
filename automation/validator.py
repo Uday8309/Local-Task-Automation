@@ -277,13 +277,12 @@ def validate_step(step: Step) -> List[str]:
             errors.append(f"{label}: write_csv requires an output path.")
     elif action in DESKTOP_ACTIONS:
         errors.extend(validate_desktop_step(step, label))
-    if action not in DESKTOP_ACTIONS:
-        risk = classify_step_risk(step)
-        if risk and not step.sensitive:
-            errors.append(
-                f"{label}: {risk}; mark this step sensitive to require "
-                "execution-bound approval."
-            )
+    risk = classify_step_risk(step)
+    if risk and not step.sensitive:
+        errors.append(
+            f"{label}: {risk}; mark this step sensitive to require "
+            "execution-bound approval."
+        )
     return errors
 
 
