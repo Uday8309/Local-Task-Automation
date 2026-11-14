@@ -109,6 +109,7 @@ def test_desktop_workflow_cannot_be_scheduled_from_ui(
                     action="desktop_click",
                     target="10,10",
                     retry_count=0,
+                    sensitive=True,
                 )
             ],
         )
