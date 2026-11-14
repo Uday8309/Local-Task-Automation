@@ -35,7 +35,7 @@ def test_scheduler_starts_on_dashboard_and_is_shared_across_reruns(
         app.SCHEDULES_SERVICE, "ensure_started", fake_ensure_started
     )
     try:
-        first_session = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
+        first_session = AppTest.from_string("import app\napp.main()", default_timeout=30).run()
         assert not first_session.exception, first_session.exception
         assert first_session.radio(key="page").value == "Dashboard"
         assert len(calls) == 1
