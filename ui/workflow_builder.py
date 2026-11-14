@@ -162,6 +162,11 @@ def _render_rows() -> None:
         return
 
     for index, row in enumerate(rows):
+        # Legacy workflows may predate action-based approval flags. Keep the
+        # visible status consistent with the same backend risk classifier
+        # used by the builder conversion and validator.
+        if classify_step_risk(Step.from_dict(row)):
+            row["sensitive"] = True
         with st.container(border=True):
             head, controls = st.columns([6, 3])
             head.markdown(
@@ -211,6 +216,13 @@ def _edit_row_form(index: int) -> None:
     """Inline editor for one row: description, expected result, sensitive."""
     rows = _session_rows()
     row = rows[index]
+    risk_reason = classify_step_risk(Step.from_dict(row))
+    sensitive_key = f"wfb_e_sens_{index}"
+    if risk_reason:
+        row["sensitive"] = True
+        # Refresh a stale widget value from a pre-hardening saved row before
+        # the checkbox is created in this render.
+        st.session_state[sensitive_key] = True
     with st.container(border=True):
         st.markdown(f"**Edit step {index + 1} (`{row['action']}`)**")
         row["description"] = st.text_input(
@@ -223,7 +235,10 @@ def _edit_row_form(index: int) -> None:
         c1, c2, c3 = st.columns([2, 2, 1])
         row["sensitive"] = c1.checkbox(
             "Sensitive (requires approval before running)",
-            value=bool(row.get("sensitive")), key=f"wfb_e_sens_{index}")
+            value=bool(row.get("sensitive")), key=sensitive_key,
+            disabled=bool(risk_reason),
+            help=(risk_reason or
+                  "Mark this for extra approval when it may change data or state."))
         row["timeout"] = c2.number_input(
             "Step timeout (s)", min_value=1, max_value=600,
             value=int(row.get("timeout", 30)), key=f"wfb_e_to_{index}")
