@@ -222,10 +222,14 @@ def test_actual_app_routes_create_and_edit_as_distinct_modes(
             status="success",
         ),
     )
+    monkeypatch.setattr(app, "start_thread_stack_diagnostics", lambda data_dir: None)
+    monkeypatch.setattr(app.SCHEDULES_SERVICE, "ensure_started",
+                        lambda db, settings: object())
     app.get_database.clear()
+    app._start_scheduler_once.clear()
 
     try:
-        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
+        at = AppTest.from_function(app.main, default_timeout=30).run()
         assert not at.exception, f"app raised on dashboard: {at.exception!r}"
 
         at.radio(key="page").set_value("Create Automation").run()
