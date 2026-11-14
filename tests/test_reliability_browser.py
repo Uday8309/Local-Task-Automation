@@ -212,8 +212,12 @@ def test_changed_selector_accessible_role_still_works(site, browser_settings, db
         Step(step_id="s2", action="click", target="testid=stable-target", sensitive=True),
         Step(step_id="s3", action="verify_text", value="clicked", timeout=5),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_changed")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_changed", approvals
+    )
     assert status == "success", state.error
+    assert approvals["count"] == 1
 
 
 def test_changed_selector_raw_id_fails_cleanly(site, browser_settings, db):
@@ -224,8 +228,12 @@ def test_changed_selector_raw_id_fails_cleanly(site, browser_settings, db):
         Step(step_id="s2", action="click", target="css=#target-does-not-exist",
              timeout=2, retry_count=0, sensitive=True),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_changed_bad")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_changed_bad", approvals
+    )
     assert status == "failed"
+    assert approvals["count"] == 1
     assert "Cannot click" in state.error
 
 
@@ -240,8 +248,12 @@ def test_popup_click_keeps_main_page_usable(site, browser_settings, db):
              sensitive=True),
         Step(step_id="s3", action="verify_text", value="Popup page", timeout=5),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_popup")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_popup", approvals
+    )
     assert status == "success", state.error
+    assert approvals["count"] == 1
 
 
 
