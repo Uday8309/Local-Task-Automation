@@ -12,6 +12,8 @@ covered by mocked tests plus the manual-only smoke script
 
 from __future__ import annotations
 
+import threading
+
 import time
 from typing import Generator
 
