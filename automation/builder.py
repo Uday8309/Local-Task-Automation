@@ -31,7 +31,7 @@ from .models import (
     new_id,
     now_iso,
 )
-from .validator import validate_workflow
+from .validator import classify_step_risk, validate_workflow
 
 # ---------------------------------------------------------------------------
 # Action catalog: which fields the visual editor renders per action.
@@ -214,7 +214,12 @@ def step_from_row(row: Dict[str, Any]) -> Step:
     # Reuse the schema's own coercion rules (str/int/bool normalization).
     data["step_id"] = str(data.get("step_id") or "") or new_id("step_")
     data["action"] = action
-    return Step.from_dict(data)
+    step = Step.from_dict(data)
+    # Preserve any existing approval flag and add the shared backend risk
+    # classification when an editor changes an action into a risky one.
+    if classify_step_risk(step):
+        step.sensitive = True
+    return step
 
 
 def rows_from_steps(steps: List[Step]) -> List[Dict[str, Any]]:
