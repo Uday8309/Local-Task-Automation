@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import sqlite3
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -249,14 +250,10 @@ def import_workflow(
         # Create-only persistence closes the check-then-upsert race: an import
         # must never replace an existing workflow with the same ID.
         db.create_workflow(workflow)
-    except Exception as exc:
-        # sqlite3.IntegrityError is intentionally handled here without
-        # importing SQLite implementation details into the ZIP module.
-        if exc.__class__.__name__ == "IntegrityError":
-            raise WorkflowImportError(
-                f"Workflow ID '{workflow.workflow_id}' already exists; import was not applied."
-            ) from exc
-        if isinstance(exc, (ValueError, OSError)):
-            raise WorkflowImportError(f"Could not save imported workflow: {exc}") from exc
-        raise
+    except sqlite3.IntegrityError as exc:
+        raise WorkflowImportError(
+            f"Workflow ID '{workflow.workflow_id}' already exists; import was not applied."
+        ) from exc
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise WorkflowImportError(f"Could not save imported workflow: {exc}") from exc
     return workflow, warnings
