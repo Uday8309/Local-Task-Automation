@@ -159,9 +159,9 @@ def test_file_operations_sandboxed_end_to_end(e2e_settings, db,
     # allowed_directories list (set by the e2e_settings fixture).
     wf = Workflow(workflow_id="wf_files", name="files", timeout=60, steps=[
         Step(step_id="s1", action="create_folder",
-             target=str(allowed_dir / "inbox")),
+             target=str(allowed_dir / "inbox"), sensitive=True),
         Step(step_id="s2", action="create_folder",
-             target=str(outside / "escape")),
+             target=str(outside / "escape"), sensitive=True),
     ])
     status, state = _execute(wf, e2e_settings, db, "exec_files")
     assert status == "failed"                       # step 2 blocked
