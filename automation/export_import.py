@@ -33,7 +33,7 @@ _MAX_MANIFEST_SIZE = 256 * 1024
 # These are indicators, not a complete secret detector. Findings deliberately
 # identify the field but never echo the potentially sensitive value.
 _SECRET_KEY_RE = re.compile(
-    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth(?:orization)?|"
+    r"(?:api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth(?:orization)?|"
     r"password|passwd|secret|client[_-]?secret|private[_-]?key|"
     r"credential|session[_-]?token|cookie|otp|passcode|cvv|card[_-]?number)",
     re.IGNORECASE,
@@ -224,10 +224,7 @@ def import_workflow(
     confirm_sensitive: bool = False,
 ) -> Tuple[Workflow, List[str]]:
     """Validate and persist a workflow package; never overwrite an existing ID."""
-    workflow, manifest, findings = _read_package(zip_bytes)
-    errors = validate_workflow(workflow)
-    if errors:
-        raise WorkflowImportError("Imported workflow is invalid: " + "; ".join(errors))
+    workflow, manifest, findings = _validate_zip_package(zip_bytes)
 
     if findings and not confirm_sensitive:
         fields = ", ".join(f"{item['step_id']}.{item['field']}" for item in findings)
