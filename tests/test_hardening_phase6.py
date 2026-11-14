@@ -242,8 +242,18 @@ def test_e2e_values_never_persist_in_plain_text(hsite, he2e, db) -> None:
     logger.on_line = state.append_log
     db.create_execution(execution_id, wf.workflow_id, wf.name,
                         len(wf.steps))
-    status = WorkflowRunner(wf, he2e, db, state, logger).run()
-    assert status == "success"
+    runner = WorkflowRunner(wf, he2e, db, state, logger)
+    run_result: list[str] = []
+    import threading
+    run_thread = threading.Thread(
+        target=lambda: run_result.append(runner.run()), daemon=True
+    )
+    run_thread.start()
+    _approve_sensitive(state, True)
+    run_thread.join(timeout=30)
+    assert not run_thread.is_alive(), "Sensitive value workflow did not finish."
+    assert run_result and run_result[0] == "success"
+    status = run_result[0]
     record = db.get_execution(execution_id)
     blob = " ".join(str(v) for v in record.values())
     assert secret not in blob
