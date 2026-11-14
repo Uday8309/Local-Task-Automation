@@ -236,5 +236,4 @@ def test_recorded_workflow_runs_on_existing_runner(settings, db, monkeypatch):
     assert outcomes and outcomes[0] == "success"
     assert approvals >= 1
     assert db.get_execution("exec_compat")["status"] == "success"
-    assert db.get_execution("exec_compat")["status"] == "success"
 
