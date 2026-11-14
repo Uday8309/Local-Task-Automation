@@ -17,13 +17,10 @@ def test_scheduler_starts_on_dashboard_and_is_shared_across_reruns(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import app
-    import automation.thread_diagnostics as diagnostics
 
     monkeypatch.setenv("LTA_DATA_DIR", str(tmp_path / "app-startup"))
     monkeypatch.chdir(ROOT)
-    monkeypatch.setattr(
-        diagnostics, "start_thread_stack_diagnostics", lambda data_dir: None
-    )
+    monkeypatch.setattr(app, "start_thread_stack_diagnostics", lambda data_dir: None)
     app.get_database.clear()
     app._start_scheduler_once.clear()
 
@@ -38,9 +35,7 @@ def test_scheduler_starts_on_dashboard_and_is_shared_across_reruns(
         app.SCHEDULES_SERVICE, "ensure_started", fake_ensure_started
     )
     try:
-        first_session = AppTest.from_file(
-            str(ROOT / "app.py"), default_timeout=30
-        ).run()
+        first_session = AppTest.from_function(app.main, default_timeout=30).run()
         assert not first_session.exception, first_session.exception
         assert first_session.radio(key="page").value == "Dashboard"
         assert len(calls) == 1
@@ -49,9 +44,7 @@ def test_scheduler_starts_on_dashboard_and_is_shared_across_reruns(
         # process resource and do not make another startup request.
         first_session.radio(key="page").set_value("Automation Library").run()
         assert not first_session.exception, first_session.exception
-        second_session = AppTest.from_file(
-            str(ROOT / "app.py"), default_timeout=30
-        ).run()
+        second_session = AppTest.from_function(app.main, default_timeout=30).run()
         assert not second_session.exception, second_session.exception
         assert len(calls) == 1
     finally:
