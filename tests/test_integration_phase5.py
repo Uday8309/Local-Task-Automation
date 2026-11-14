@@ -138,7 +138,7 @@ def test_failure_is_reported_accurately_end_to_end(site, e2e_settings, db):
         Step(step_id="s1", action="open_url", url=site.url("/form")),
         Step(step_id="s2", action="click",
              target='role=button[name="Does Not Exist"]', timeout=5,
-             retry_count=0),
+             retry_count=0, sensitive=True),
     ])
     status, state = _execute(wf, e2e_settings, db, "exec_fail")
     assert status == "failed"
