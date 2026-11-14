@@ -99,8 +99,10 @@ def test_full_form_flow_succeeds(site, browser_settings, db):
              timeout=10),
         Step(step_id="s7", action="verify_url", value="/thanks", timeout=5),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_form")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(wf, browser_settings, db, "exec_form", approvals)
     assert status == "success", state.error
+    assert approvals["count"] == 4
 
 
 def test_invalid_input_verification_step(site, browser_settings, db):
@@ -115,8 +117,12 @@ def test_invalid_input_verification_step(site, browser_settings, db):
         Step(step_id="s4", action="verify_text", value="Error: invalid email",
              timeout=10),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_invalid")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_invalid", approvals
+    )
     assert status == "success", state.error
+    assert approvals["count"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -171,8 +177,12 @@ def test_successful_download_saves_and_verifies(site, browser_settings, db):
              timeout=15, retry_count=0, sensitive=True),
         Step(step_id="s4", action="verify_file_exists", target="reports/report.csv"),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_dl_ok")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_dl_ok", approvals
+    )
     assert status == "success", state.error
+    assert approvals["count"] == 2
     saved = browser_settings.download_path / "reports" / "report.csv"
     assert saved.exists()
     assert b"month,amount" in saved.read_bytes()
