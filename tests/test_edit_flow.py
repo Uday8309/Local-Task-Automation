@@ -229,7 +229,7 @@ def test_actual_app_routes_create_and_edit_as_distinct_modes(
     app._start_scheduler_once.clear()
 
     try:
-        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
+        at = AppTest.from_string("import app\napp.main()", default_timeout=30).run()
         assert not at.exception, f"app raised on dashboard: {at.exception!r}"
 
         at.radio(key="page").set_value("Create Automation").run()
