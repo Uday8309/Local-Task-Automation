@@ -246,7 +246,17 @@ def import_workflow(
             "the imported workflow has a different ID."
         )
     try:
-        db.save_workflow(workflow)
-    except (ValueError, OSError) as exc:
-        raise WorkflowImportError(f"Could not save imported workflow: {exc}") from exc
+        # Create-only persistence closes the check-then-upsert race: an import
+        # must never replace an existing workflow with the same ID.
+        db.create_workflow(workflow)
+    except Exception as exc:
+        # sqlite3.IntegrityError is intentionally handled here without
+        # importing SQLite implementation details into the ZIP module.
+        if exc.__class__.__name__ == "IntegrityError":
+            raise WorkflowImportError(
+                f"Workflow ID '{workflow.workflow_id}' already exists; import was not applied."
+            ) from exc
+        if isinstance(exc, (ValueError, OSError)):
+            raise WorkflowImportError(f"Could not save imported workflow: {exc}") from exc
+        raise
     return workflow, warnings
