@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .models import ParseIssue, ParseResult, Step, Workflow, new_id, now_iso
 from .recorder import CapturedAction
-from .validator import validate_url, validate_workflow
+from .validator import classify_step_risk, validate_url, validate_workflow
 
 # Locator strategy order (accessible first - matches the spec).
 _STABLE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
@@ -212,6 +212,12 @@ def _action_to_step(action: CapturedAction, index: int) -> Tuple[Step, Optional[
         step.action = "uncheck"
     else:
         return step, f"Unsupported captured action kind: {action.kind}"
+
+    # Recorded browser interactions are replayed actions, not static form
+    # descriptions. Mark every action classified by the shared backend risk
+    # policy so execution collects approval before changing remote state.
+    if classify_step_risk(step):
+        step.sensitive = True
 
     return step, reason
 
