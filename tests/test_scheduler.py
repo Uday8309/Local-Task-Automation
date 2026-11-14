@@ -1344,9 +1344,14 @@ def test_local_timezone_falls_back_to_host_zone(db):
     after = datetime(2026, 3, 10, 20, 0, tzinfo=timezone.utc)
     schedule.compute_next(after)
     nxt = datetime.fromisoformat(schedule.next_run_at)
-    # local = this computer's timezone; on this host it is UTC+5:30.
+    # "local" follows the CI/host timezone; do not assume a developer's
+    # workstation offset (GitHub's Windows runners may be configured as UTC).
+    from automation.scheduler import resolve_timezone
+    expected_offset = datetime(2026, 3, 10, 20, 0, tzinfo=timezone.utc).astimezone(
+        resolve_timezone("local")
+    ).utcoffset()
     assert schedule.timezone == "local"
-    assert nxt.utcoffset().total_seconds() == 5.5 * 3600
+    assert nxt.utcoffset() == expected_offset
     assert (nxt.hour, nxt.minute) == (9, 0)
 
 
