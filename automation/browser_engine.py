@@ -12,13 +12,17 @@ bypasses authentication, CAPTCHAs or MFA.
 from __future__ import annotations
 
 import re
+import logging
+import os
+import shutil
+import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Optional
 
 from .settings_store import Settings
-from .validator import validate_url
+from .validator import sanitize_path_string, validate_url
 
 
 class BrowserEngineError(Exception):
@@ -33,7 +37,12 @@ _ROLE_RE = re.compile(r"^role=(?P<role>\w+)(?:\[name=(?P<name>.+)\])?$", re.DOTA
 
 
 class BrowserEngine:
-    """Executes the browser actions of a workflow with Playwright."""
+    """Executes browser actions for WorkflowRunner with Playwright.
+
+    Approval is a workflow concern and is enforced by WorkflowRunner before
+    dispatch. This low-level engine is not exposed as an application run path
+    and deliberately does not maintain its own approval state.
+    """
 
     def __init__(self, settings: Settings, stop_event: threading.Event,
                  execution_id: str = "exec") -> None:
@@ -59,44 +68,52 @@ class BrowserEngine:
         engine_name = (self.settings.browser_engine or "chromium").lower()
         if engine_name not in ("chromium", "firefox", "webkit"):
             engine_name = "chromium"
-        self._playwright = sync_playwright().start()
-        browser_type = getattr(self._playwright, engine_name)
-        profile = self.settings.profile_path
-        profile.mkdir(parents=True, exist_ok=True)
-        download_dir = self.settings.download_path
-        download_dir.mkdir(parents=True, exist_ok=True)
-        self._context = browser_type.launch_persistent_context(
-            str(profile),
-            headless=bool(self.settings.headless),
-            accept_downloads=True,
-            viewport={"width": 1280, "height": 900},
-        )
-        if self._context.pages:
-            self._page = self._context.pages[0]
-        else:
-            self._page = self._context.new_page()
-        self._page.on("download", self._on_download)
-        self._page.set_default_timeout(self.default_timeout_ms)
+        try:
+            self._playwright = sync_playwright().start()
+            browser_type = getattr(self._playwright, engine_name)
+            profile = self.settings.profile_path
+            profile.mkdir(parents=True, exist_ok=True)
+            download_dir = self.settings.download_path
+            download_dir.mkdir(parents=True, exist_ok=True)
+            self._context = browser_type.launch_persistent_context(
+                str(profile),
+                headless=bool(self.settings.headless),
+                accept_downloads=True,
+                viewport={"width": 1280, "height": 900},
+            )
+            if self._context.pages:
+                self._page = self._context.pages[0]
+            else:
+                self._page = self._context.new_page()
+            self._page.on("download", self._on_download)
+            self._page.set_default_timeout(self.default_timeout_ms)
+        except Exception:
+            self.close()
+            raise
 
     def _on_download(self, download: Any) -> None:
         """Remember the most recent download triggered on the page."""
         self._pending_download = {"download": download, "at": time.time()}
 
     def close(self) -> None:
-        """Close the browser and Playwright resources (never raises)."""
-        for closer in (self._context, self._playwright):
-            if closer is None:
-                continue
-            try:
-                if closer is self._context:
-                    closer.close()
-                else:
-                    closer.stop()
-            except Exception:  # noqa: BLE001 - cleanup must not raise
-                pass
+        """Close resources once, reporting failures without masking shutdown."""
+        context, playwright = self._context, self._playwright
         self._context = None
         self._playwright = None
         self._page = None
+        for resource, action, closer in (
+            ("browser context", "close", context),
+            ("Playwright driver", "stop", playwright),
+        ):
+            if closer is None:
+                continue
+            try:
+                getattr(closer, action)()
+            except Exception:  # noqa: BLE001 - cleanup must not mask result
+                logging.getLogger(__name__).exception(
+                    "%s cleanup failed for execution %s",
+                    resource, self.execution_id,
+                )
 
     @property
     def page(self):
@@ -262,30 +279,120 @@ class BrowserEngine:
         except Exception:  # noqa: BLE001 - failure() may raise on cancel
             pass
 
-        target = (destination or "").strip().strip("\"'")
-        base = Path(self.settings.download_path)
-        if not target:
-            out = base
-        else:
-            candidate = Path(target).expanduser()
-            out = candidate if candidate.is_absolute() else base / target
+        target = sanitize_path_string(destination)
+        if "\x00" in target:
+            raise BrowserEngineError(
+                "Invalid or unpermitted download destination: null byte in path."
+            )
+        filename = str(getattr(download, "suggested_filename", "") or "")
+        if (
+            not filename
+            or filename in (".", "..")
+            or Path(filename).name != filename
+            or PureWindowsPath(filename).name != filename
+        ):
+            raise BrowserEngineError("Download has an invalid suggested filename.")
+
         # Treat the destination as an explicit file path only when it ends
         # with an extension that starts with a letter - dotted folder names
         # like "reports.2026" must stay folders (regression from audit E-5).
         is_file = bool(re.search(r"\.[A-Za-z][A-Za-z0-9]{0,9}$", target or ""))
-        if is_file:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            final_path = out
-        else:
-            out.mkdir(parents=True, exist_ok=True)
-            final_path = out / download.suggested_filename
+
         try:
-            download.save_as(str(final_path))
+            allowed_roots = tuple(
+                Path(root).expanduser().resolve()
+                for root in self.settings.resolved_allowed_directories()
+            )
+            if not allowed_roots:
+                raise BrowserEngineError(
+                    "No permitted directories are configured for downloads."
+                )
+
+            base = Path(self.settings.download_path).expanduser().resolve()
+            candidate = Path(target).expanduser() if target else base
+            if not candidate.is_absolute():
+                candidate = base / candidate
+            resolved = candidate.resolve()
+            requested_path = resolved if is_file else resolved / filename
+            self._require_allowed_download_path(requested_path, allowed_roots)
+
+            parent = requested_path.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            # Resolve again after creating parents so existing symlinks and
+            # reparse points are accounted for before writing any download.
+            parent = parent.resolve()
+            self._require_allowed_download_path(parent, allowed_roots)
+            final_path = (parent / requested_path.name).resolve()
+            self._require_allowed_download_path(final_path, allowed_roots)
+            if final_path.exists() and final_path.is_dir():
+                raise BrowserEngineError(
+                    f"Download destination is a directory: {final_path}"
+                )
+        except BrowserEngineError:
+            raise
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise BrowserEngineError(
+                f"Invalid or unpermitted download destination: {_short(exc)}"
+            ) from exc
+
+        staging_dir = None
+        try:
+            # Stage beside the destination, then atomically replace the final
+            # file. A failed save never leaves a partial file at final_path.
+            staging_dir = Path(tempfile.mkdtemp(
+                prefix=".lta-download-", dir=str(parent)
+            )).resolve()
+            self._require_allowed_download_path(staging_dir, allowed_roots)
+            staging_path = staging_dir / final_path.name
+            self._require_allowed_download_path(staging_path, allowed_roots)
+            download.save_as(str(staging_path))
+            if not staging_path.is_file():
+                raise BrowserEngineError(
+                    f"Download verification failed: {staging_path} not found."
+                )
+
+            # Recheck immediately before the final filesystem operation.
+            current_parent = final_path.parent.resolve()
+            self._require_allowed_download_path(current_parent, allowed_roots)
+            if current_parent != parent:
+                raise BrowserEngineError(
+                    "Download destination changed during the save operation."
+                )
+            current_final = (current_parent / final_path.name).resolve()
+            self._require_allowed_download_path(current_final, allowed_roots)
+            os.replace(staging_path, current_final)
+            final_path = current_final
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, BrowserEngineError):
+                raise
             raise BrowserEngineError(f"Could not save download: {_short(exc)}") from exc
-        if not final_path.exists():
-            raise BrowserEngineError(f"Download verification failed: {final_path} not found.")
+        finally:
+            if staging_dir is not None:
+                try:
+                    shutil.rmtree(staging_dir)
+                except OSError:
+                    logging.getLogger(__name__).exception(
+                        "Could not remove temporary download directory %s "
+                        "for execution %s",
+                        staging_dir, self.execution_id,
+                    )
+        if not final_path.is_file():
+            raise BrowserEngineError(
+                f"Download verification failed: {final_path} not found."
+            )
         return str(final_path)
+
+    @staticmethod
+    def _require_allowed_download_path(path: Path, allowed_roots) -> None:
+        """Reject a canonical path outside all configured allowed roots."""
+        resolved = Path(path).resolve()
+        if not any(
+            resolved == root or resolved.is_relative_to(root)
+            for root in allowed_roots
+        ):
+            raise BrowserEngineError(
+                f"Download destination is outside permitted directories: {resolved}"
+            )
 
     def take_screenshot(self, name: str = "") -> str:
         """Capture a screenshot of the current page and return its path."""

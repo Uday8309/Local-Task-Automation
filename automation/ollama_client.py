@@ -1,8 +1,9 @@
-"""Optional Ollama integration (local, never required).
+"""Optional Ollama integration (never required).
 
-Uses only the Python standard library against the local Ollama HTTP API.
-If Ollama is not installed or not running, every call fails gracefully and
-the application continues to work exactly the same.
+Uses only the Python standard library against the configured Ollama HTTP API.
+The configured endpoint may be local or remote; request content is sent there.
+If the endpoint is unavailable, model-assisted creation can fall back to the
+deterministic interpreter.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from typing import Tuple
 
 
 def check_connection(endpoint: str, model: str = "") -> Tuple[bool, str]:
-    """Return (reachable, message) for the local Ollama endpoint."""
+    """Return (reachable, message) for the configured Ollama endpoint."""
     endpoint = (endpoint or "").rstrip("/")
     if not endpoint:
         return False, "No Ollama endpoint configured."
@@ -54,11 +55,12 @@ _SYSTEM_FOR_WORKFLOW_LINES = (
 
 def propose_workflow_lines(endpoint: str, model: str, task: str,
                            context: str = "") -> str:
-    """Ask the local model for canonical instruction lines (never code).
+    """Ask the configured model endpoint for canonical instruction lines.
 
     Raises when Ollama is unavailable or returns nothing usable. The caller
     feeds the returned lines through the deterministic parser + validator,
     so model hallucinations become flagged manual steps instead of actions.
+    The request contains the task text and context passed by the caller.
     """
     endpoint = (endpoint or "").rstrip("/")
     body = task.strip()
@@ -85,10 +87,11 @@ def propose_workflow_lines(endpoint: str, model: str, task: str,
 
 
 def suggest_steps(endpoint: str, model: str, documentation: str) -> str:
-    """Ask the local model to suggest steps (raw text, never executed).
+    """Ask the configured model endpoint to suggest steps (not executed).
 
     Raises when Ollama is unavailable; callers must treat the output as a
-    suggestion for the user to review, never as executable instructions.
+    suggestion for the user to review, never as executable instructions. The
+    request contains the supplied documentation text.
     """
     endpoint = (endpoint or "").rstrip("/")
     payload = json.dumps(

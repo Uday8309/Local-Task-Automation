@@ -104,18 +104,19 @@ def test_valid_rows_pass_validation():
     rows = [
         _row("open_url", url="https://example.com", description="Open"),
         _row("verify_text", value="Example", description="Check text"),
-        _row("create_folder", target="reports", description="Make folder"),
+        _row("create_folder", target="reports", description="Make folder",
+             sensitive=True),
         _row("read_csv", target="data.csv", description="Read data"),
         _row("filter_rows", target="data.csv",
              value='eq(Product, "Pen")', url="out.csv",
-             description="Filter rows"),
+             description="Filter rows", sensitive=True),
         _row("select_columns", target="data.csv",
              value="select_columns(Product, Price)", url="out.csv",
-             description="Pick columns"),
+             description="Pick columns", sensitive=True),
         _row("calculate_summary", target="data.csv",
              value="sum(Price)", description="Summarise"),
         _row("write_csv", target="data.csv", value="out.csv",
-             description="Write output"),
+             description="Write output", sensitive=True),
         _row("desktop_move", target="10,20", description="Move pointer"),
     ]
     assert B.validate_rows(rows) == []
@@ -148,7 +149,7 @@ def test_csv_rows_roundtrip_and_validate():
         _row("read_csv", target="data.csv", description="Read"),
         _row("filter_rows", target="data.csv",
              value='ge(Price, "20")', url="filtered.csv",
-             description="Filter"),
+             description="Filter", sensitive=True),
         _row("calculate_summary", target="filtered.csv",
              value="sum(Price)", description="Sum"),
     ]
@@ -233,7 +234,7 @@ def test_workflow_from_rows_dedupes_step_ids():
 def test_assembled_workflow_validates():
     rows = [
         _row("open_url", url="https://example.com", description="Open"),
-        _row("desktop_press", value="ctrl+c", description="Copy"),
+        _row("desktop_press", value="ctrl+c", description="Copy", sensitive=True),
     ]
     wf = B.workflow_from_rows(rows, workflow_id="wf_v", name="Valid")
     assert validate_workflow(wf) == []
@@ -246,7 +247,8 @@ def test_assembled_workflow_validates():
 def test_builder_workflow_roundtrips_through_database(db: Database):
     wf = B.workflow_from_rows(
         [_row("open_url", url="https://example.com", description="Open"),
-         _row("create_folder", target="reports", description="Folder")],
+         _row("create_folder", target="reports", description="Folder",
+              sensitive=True)],
         workflow_id="wf_db", name="Persisted", description="desc")
     db.save_workflow(wf)
     loaded = db.get_workflow("wf_db")
@@ -327,7 +329,8 @@ def test_builder_desktop_workflow_rejected_by_scheduler(
             return "exec_never"
 
     wf = B.workflow_from_rows(
-        [_row("desktop_click", target="5,5", description="Click")],
+        [_row("desktop_click", target="5,5", description="Click",
+              sensitive=True)],
         workflow_id="wf_sched_gate", name="Sched gate")
     db.save_workflow(wf)
     db.save_schedule(Schedule(schedule_id="sched_bg",
@@ -347,9 +350,12 @@ def test_builder_desktop_workflow_rejected_by_scheduler(
 
 def test_builder_cannot_create_retrying_desktop_input():
     """Desktop input rows default to zero retries and must validate."""
-    rows = [_row("desktop_click", target="1,1", retry_count=0)]
+    rows = [_row("desktop_click", target="1,1", retry_count=0, sensitive=True)]
     assert B.validate_rows(rows) == []
+    unflagged = [_row("desktop_click", target="1,1", retry_count=0)]
+    assert any("sensitive" in error for error in B.validate_rows(unflagged))
     bad = [_row("desktop_click", target="1,1", retry_count=3)]
+    bad[0]["sensitive"] = True
     assert B.validate_rows(bad)  # rejected by the validator
 
 
@@ -389,6 +395,4 @@ def test_first_assemble_of_blank_draft_mints_stable_id():
     finally:
         st.session_state.pop("wfb_rows", None)
         st.session_state.pop("wfb_meta", None)
-
-
 

@@ -36,7 +36,9 @@ def test_schedules_page_opens_with_a_saved_workflow(
     monkeypatch.setattr(
         schedules_page.SCHEDULES_SERVICE,
         "ensure_started",
-        lambda db, settings: None,
+        lambda db, settings: pytest.fail(
+            "Opening the Schedules page must not own scheduler startup"
+        ),
     )
 
     db = Database(get_data_dir() / "automation.db")

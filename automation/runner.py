@@ -72,9 +72,11 @@ class RunState:
         self.log_lines: List[str] = []
         self.awaiting_step_id = ""
         self.awaiting_step_description = ""
+        self.approval_request_id: Optional[str] = None
         self._lock = threading.Lock()
         self._approval = threading.Event()
         self.approval_decision: Optional[bool] = None
+        self._approval_deadline: Optional[float] = None
 
     def snapshot(self) -> Dict:
         """Return a plain-dict copy for safe cross-thread reads."""
@@ -92,6 +94,7 @@ class RunState:
                 "log_lines": list(self.log_lines[-300:]),
                 "awaiting_step_id": self.awaiting_step_id,
                 "awaiting_step_description": self.awaiting_step_description,
+                "approval_request_id": self.approval_request_id,
             }
 
     def set_status(self, status: str, error: str = "") -> None:
@@ -101,35 +104,122 @@ class RunState:
             if error:
                 self.error = error
 
-    def append_log(self, line: str) -> None:
+    def append_log(self, line: str, timeout: Optional[float] = None) -> bool:
         """Append a log line for live display."""
-        with self._lock:
+        acquired = (
+            self._lock.acquire()
+            if timeout is None
+            else self._lock.acquire(timeout=max(0.0, timeout))
+        )
+        if not acquired:
+            return False
+        try:
             self.log_lines.append(line)
             if len(self.log_lines) > 1000:
                 del self.log_lines[:200]
+            return True
+        finally:
+            self._lock.release()
 
-    def request_approval(self, step: Step) -> bool:
+    def request_approval(
+        self, step: Step, stop_event: Optional[threading.Event] = None
+    ) -> bool:
         """Pause for sensitive-step approval. True = proceed, False = reject."""
-        # Clear the signal BEFORE publishing the awaiting state so a fast
-        # approver cannot have its signal wiped by a subsequent clear().
-        self._approval.clear()
         with self._lock:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            self._approval.clear()
+            approval_request_id = new_id("approval_")
             self.awaiting_step_id = step.step_id
             self.awaiting_step_description = step.description
+            self.approval_request_id = approval_request_id
             self.status = STATUS_AWAITING_APPROVAL
             self.approval_decision = None
-        approved = self._approval.wait(timeout=SENSITIVE_APPROVAL_TIMEOUT)
-        with self._lock:
-            self.awaiting_step_id = ""
-            self.awaiting_step_description = ""
-        if not approved:
-            return False
-        return bool(self.approval_decision)
+            self._approval_deadline = (
+                time.monotonic() + SENSITIVE_APPROVAL_TIMEOUT
+            )
 
-    def give_approval(self, decision: bool) -> None:
-        """Resolve a pending approval request (True = approve)."""
+        try:
+            self._approval.wait(timeout=SENSITIVE_APPROVAL_TIMEOUT)
+        finally:
+            with self._lock:
+                if self.approval_request_id == approval_request_id:
+                    if self.approval_decision is None:
+                        self.approval_decision = False
+                    decision = self.approval_decision
+                    self._clear_pending_approval_locked()
+                    if self.status == STATUS_AWAITING_APPROVAL:
+                        self.status = STATUS_RUNNING
+                else:
+                    decision = self.approval_decision
+        return decision is True
+
+    def give_approval(
+        self,
+        execution_id: str,
+        approval_request_id: str,
+        decision: bool,
+    ) -> bool:
+        """Resolve the matching pending request; return whether accepted."""
+        with self._lock:
+            return self._resolve_approval_locked(
+                execution_id, approval_request_id, decision
+            )
+
+    def reject_pending_approval(
+        self, timeout: Optional[float] = None
+    ) -> bool:
+        """Resolve a pending approval as rejected for a stop request."""
+        acquired = (
+            self._lock.acquire()
+            if timeout is None
+            else self._lock.acquire(timeout=max(0.0, timeout))
+        )
+        if not acquired:
+            return False
+        try:
+            if self.approval_request_id is None:
+                return True
+            self._resolve_approval_locked(
+                self.execution_id, self.approval_request_id, False
+            )
+            return True
+        finally:
+            self._lock.release()
+
+    def _resolve_approval_locked(
+        self,
+        execution_id: str,
+        approval_request_id: str,
+        decision: bool,
+    ) -> bool:
+        if (
+            execution_id != self.execution_id
+            or approval_request_id != self.approval_request_id
+            or self.status != STATUS_AWAITING_APPROVAL
+            or self.approval_decision is not None
+        ):
+            return False
+        if (
+            self._approval_deadline is not None
+            and time.monotonic() >= self._approval_deadline
+        ):
+            self.approval_decision = False
+            self._clear_pending_approval_locked()
+            self.status = STATUS_RUNNING
+            self._approval.set()
+            return False
         self.approval_decision = decision
+        self._clear_pending_approval_locked()
+        self.status = STATUS_RUNNING
         self._approval.set()
+        return True
+
+    def _clear_pending_approval_locked(self) -> None:
+        self.awaiting_step_id = ""
+        self.awaiting_step_description = ""
+        self.approval_request_id = None
+        self._approval_deadline = None
 
 
 class WorkflowRunner:
@@ -161,6 +251,7 @@ class WorkflowRunner:
         """Execute all steps. Returns the final status string."""
         errors = validate_workflow(self.workflow)
         if errors:
+            self.logger.close()
             return self._finish(STATUS_FAILED, "; ".join(errors))
 
         deadline = self._started_at + self.workflow.timeout
@@ -209,7 +300,9 @@ class WorkflowRunner:
                     f"{step.description or step.action}"
                 )
                 if step.sensitive:
-                    approved = self.state.request_approval(step)
+                    approved = self.state.request_approval(
+                        step, stop_event=self.stop_event
+                    )
                     if not approved:
                         if self.stop_event.is_set():
                             # Stop pressed while waiting for approval.
@@ -218,6 +311,8 @@ class WorkflowRunner:
                             STATUS_REJECTED,
                             f"Sensitive step not approved: {step.description}",
                         )
+                    if self.stop_event.is_set():
+                        return self._finish(STATUS_STOPPED, "Stopped by user.")
                     self.logger.info("Sensitive step approved by user", step=step.step_id)
                 status, error = self._run_step(step)
                 result = self.state.step_results[index]
@@ -485,6 +580,7 @@ class RunnerService:
         self._thread: Optional[threading.Thread] = None
         self._state: Optional[RunState] = None
         self._runner: Optional[WorkflowRunner] = None
+        self._shutdown_requested = False
         # Guards the check-then-start sequence so two callers (UI sessions,
         # scheduler) can never double-start an execution.
         self._start_lock = threading.Lock()
@@ -500,7 +596,8 @@ class RunnerService:
         return self._state.snapshot()
 
     def start(self, workflow: Workflow, settings: Settings, db: Database,
-              desktop_approved: bool = False) -> str:
+              desktop_approved: bool = False, *,
+              execution_source: str = "manual") -> str:
         """Validate and launch a workflow execution in the background.
 
         Raises ValueError when the workflow is invalid or another run is
@@ -512,6 +609,10 @@ class RunnerService:
         run unattended.
         """
         with self._start_lock:
+            if self._shutdown_requested:
+                raise ValueError("The runner service is shutting down.")
+            if execution_source not in ("manual", "scheduled"):
+                raise ValueError("execution_source must be manual or scheduled")
             if self.is_running():
                 raise ValueError("Another execution is already running.")
             errors = validate_workflow(workflow)
@@ -532,8 +633,10 @@ class RunnerService:
             )
             runner = WorkflowRunner(workflow, settings, db, state, logger)
             logger.on_line = state.append_log  # live log feed for the monitor
-            db.create_execution(execution_id, workflow.workflow_id, workflow.name,
-                                len(workflow.steps))
+            db.create_execution(
+                execution_id, workflow.workflow_id, workflow.name,
+                len(workflow.steps), execution_source=execution_source,
+            )
             self._state = state
             self._runner = runner
 
@@ -542,23 +645,116 @@ class RunnerService:
             self._thread.start()
             return execution_id
 
+    def start_scheduled(
+        self, workflow: Workflow, settings: Settings, db: Database
+    ) -> str:
+        """Start a scheduler-owned run excluded from manual crash recovery."""
+        return self.start(
+            workflow, settings, db, execution_source="scheduled"
+        )
+
     def stop(self) -> None:
         """Request safe cancellation of the running workflow."""
-        if self._runner is not None:
-            self._runner.stop_event.set()
-            self._runner.logger.info("Stop requested by user.")
-        if self._state is not None:
-            # Release a pending sensitive-step approval wait so Stop is
-            # effective immediately instead of after the approval timeout.
-            self._state.give_approval(False)
-            self._state.append_log("Stop requested by user...")
+        with self._start_lock:
+            self._request_stop_locked("Stop requested by user.")
 
-    def approve_sensitive(self, decision: bool) -> None:
-        """Resolve a pending sensitive-step approval (True = approve)."""
-        if self._state is not None:
-            self._state.give_approval(decision)
+    def request_shutdown(self, timeout: Optional[float] = None) -> bool:
+        """Boundedly reject new runs and signal the active run to stop."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        acquired = (
+            self._start_lock.acquire()
+            if timeout is None
+            else self._start_lock.acquire(timeout=max(0.0, timeout))
+        )
+        if not acquired:
+            return False
+        try:
+            first_request = not self._shutdown_requested
+            self._shutdown_requested = True
+            runner = self._runner
+            state = self._state
+            if runner is not None:
+                runner.stop_event.set()
+        finally:
+            self._start_lock.release()
+        if state is not None:
+            remaining = (
+                None if deadline is None
+                else max(0.0, deadline - time.monotonic())
+            )
+            if not state.reject_pending_approval(timeout=remaining):
+                return False
+            remaining = (
+                None if deadline is None
+                else max(0.0, deadline - time.monotonic())
+            )
+            if first_request and not state.append_log(
+                "Application shutdown requested.", timeout=remaining
+            ):
+                return False
+        return (
+            not first_request
+            or deadline is None
+            or time.monotonic() <= deadline
+        )
+
+    def _request_stop_locked(self, message: str) -> None:
+        runner = self._runner
+        state = self._state
+        if runner is not None:
+            runner.stop_event.set()
+            runner.logger.info(message)
+        if state is not None:
+            state.reject_pending_approval()
+            state.append_log(message)
+
+    def wait_stopped(self, timeout: Optional[float] = None) -> bool:
+        """Wait up to *timeout* seconds; never hold the service lock in join."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        acquired = (
+            self._start_lock.acquire()
+            if timeout is None
+            else self._start_lock.acquire(timeout=max(0.0, timeout))
+        )
+        if not acquired:
+            return False
+        try:
+            thread = self._thread
+        finally:
+            self._start_lock.release()
+        if thread is None:
+            return True
+        if thread is threading.current_thread():
+            return False
+        remaining = (
+            None if deadline is None
+            else max(0.0, deadline - time.monotonic())
+        )
+        thread.join(timeout=remaining)
+        return not thread.is_alive()
+
+    def shutdown(self, timeout: float = 30.0) -> bool:
+        """Signal Stop and wait boundedly; False means the worker is still alive."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        requested = self.request_shutdown(timeout=max(0.0, deadline - time.monotonic()))
+        stopped = self.wait_stopped(timeout=max(0.0, deadline - time.monotonic()))
+        return requested and stopped
+
+    def approve_sensitive(
+        self,
+        execution_id: str,
+        approval_request_id: str,
+        decision: bool,
+    ) -> bool:
+        """Resolve a matching pending request; return whether accepted."""
+        with self._start_lock:
+            state = self._state
+            if state is None:
+                return False
+            return state.give_approval(
+                execution_id, approval_request_id, decision
+            )
 
 
 # Module-level singleton: survives Streamlit script reruns.
 RUNNER_SERVICE = RunnerService()
-

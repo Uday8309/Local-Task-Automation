@@ -25,6 +25,7 @@ from .models import (
     now_iso,
 )
 from .validator import (
+    classify_step_risk,
     sanitize_path_string,
     validate_desktop_step,
     validate_url,
@@ -249,6 +250,8 @@ def _build_step(
             retry_count=0,  # pointer actions are never retried
         )
         step.sensitive = _is_sensitive(desc)
+        if classify_step_risk(step):
+            step.sensitive = True
         errors = validate_desktop_step(step)
         if errors:
             return _manual_step(desc, errors[0]), None
@@ -266,6 +269,8 @@ def _build_step(
             retry_count=0,
         )
         step.sensitive = _is_sensitive(desc)
+        if classify_step_risk(step):
+            step.sensitive = True
         errors = validate_desktop_step(step)
         if errors:
             return _manual_step(desc, errors[0]), None
@@ -694,8 +699,16 @@ def parse_documentation(
         result = _parse_yaml_steps(stripped, workflow)
         if result.issues and result.issues[0].severity == "error" and "steps:" not in stripped:
             result = _parse_text(content, workflow, default_timeout)
-        return result
-    return _parse_text(content, workflow, default_timeout)
+        return _protect_risky_steps(result)
+    return _protect_risky_steps(_parse_text(content, workflow, default_timeout))
+
+
+def _protect_risky_steps(result: ParseResult) -> ParseResult:
+    """Mark classified parser output for the runner's approval gate."""
+    for step in result.workflow.steps:
+        if classify_step_risk(step):
+            step.sensitive = True
+    return result
 
 
 def _parse_text(content: str, workflow: Workflow, default_timeout: int) -> ParseResult:

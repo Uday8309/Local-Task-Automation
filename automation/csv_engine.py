@@ -25,7 +25,9 @@ inputs are reported as failures, never silently ignored.
 
 
 import csv
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -218,7 +220,7 @@ class CsvEngine:
         is only replaced when ``allow_overwrite`` is True.
         """
         try:
-            out_path = self.file_engine.resolve(output)
+            out_path = self.file_engine.resolve_write_target(output)
         except FileEngineError as exc:
             raise CsvEngineError(str(exc)) from exc
         if out_path.exists() and not allow_overwrite:
@@ -226,11 +228,51 @@ class CsvEngine:
                 f"Output file already exists and overwrite was not approved: {out_path}"
             )
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        staging_path: Optional[Path] = None
         columns = list(rows[0].keys()) if rows else []
-        with out_path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(rows)
+        try:
+            # Re-resolve after parent creation and recheck any existing file.
+            out_path = self.file_engine.resolve_write_target(str(out_path))
+            if out_path.exists() and not allow_overwrite:
+                raise CsvEngineError(
+                    "Output file already exists and overwrite was not approved: "
+                    f"{out_path}"
+                )
+            fd, staging_name = tempfile.mkstemp(
+                prefix=".lta-csv-", dir=str(out_path.parent)
+            )
+            staging_path = Path(staging_name)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(
+                    handle, fieldnames=columns, extrasaction="ignore"
+                )
+                writer.writeheader()
+                writer.writerows(rows)
+
+            # Atomic replacement does not write through a hard-link entry.
+            # The preceding metadata check rejects links already present.
+            out_path = self.file_engine.resolve_write_target(str(out_path))
+            if out_path.exists() and not allow_overwrite:
+                raise CsvEngineError(
+                    "Output file already exists and overwrite was not approved: "
+                    f"{out_path}"
+                )
+            os.replace(staging_path, out_path)
+            staging_path = None
+        except FileEngineError as exc:
+            raise CsvEngineError(str(exc)) from exc
+        except OSError as exc:
+            raise CsvEngineError(f"Could not write CSV output: {exc}") from exc
+        finally:
+            if staging_path is not None:
+                try:
+                    staging_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # Retaining a unique staging file is safer than deleting
+                    # a path whose ownership cannot be confirmed after a race.
+                    pass
         return out_path
 
     def select_columns(self, target: str, ops: str, output: str = "",

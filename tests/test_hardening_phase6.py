@@ -43,18 +43,36 @@ def he2e(settings: Settings, allowed_dir) -> Settings:
     return settings
 
 
-def _approve_sensitive(state, approve: bool = True) -> None:
-    import threading
+def _approve_sensitive(
+    state, approve: bool = True, timeout: float = 10.0
+) -> None:
     import time
 
-    def decide():
-        for _ in range(200):
-            if state.status == "awaiting_approval":
-                break
-            time.sleep(0.05)
-        state.give_approval(approve)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snapshot = state.snapshot()
+        if snapshot["status"] == "awaiting_approval":
+            assert state.give_approval(
+                snapshot["execution_id"],
+                snapshot["approval_request_id"],
+                approve,
+            )
+            return
+        time.sleep(0.05)
 
-    threading.Thread(target=decide, daemon=True).start()
+    snapshot = state.snapshot()
+    if snapshot["status"] == "awaiting_approval":
+        assert state.give_approval(
+            snapshot["execution_id"],
+            snapshot["approval_request_id"],
+            approve,
+        )
+        return
+    pytest.fail(
+        "Runner did not request sensitive-step approval within "
+        f"{timeout:.1f}s (status={snapshot['status']!r}, "
+        f"step={snapshot['awaiting_step_id']!r})."
+    )
 
 
 def test_lifecycle_doc_to_builder_edit_to_execution(
@@ -97,8 +115,31 @@ def test_lifecycle_doc_to_builder_edit_to_execution(
     logger.on_line = state.append_log
     db.create_execution(execution_id, stored.workflow_id, stored.name,
                         len(stored.steps))
-    _approve_sensitive(state, True)
-    status = WorkflowRunner(stored, he2e, db, state, logger).run()
+    runner = WorkflowRunner(stored, he2e, db, state, logger)
+    run_result: list[str] = []
+    import threading
+
+    run_thread = threading.Thread(
+        target=lambda: run_result.append(runner.run()), daemon=True
+    )
+    run_thread.start()
+    approval_received = False
+    try:
+        _approve_sensitive(state, True)
+        approval_received = True
+    finally:
+        if not approval_received and run_thread.is_alive():
+            runner.stop_event.set()
+            assert state.give_approval(
+                snapshot["execution_id"],
+                snapshot["approval_request_id"],
+                False,
+            )
+            run_thread.join(timeout=10)
+    run_thread.join(timeout=130)
+    assert not run_thread.is_alive(), "Workflow runner did not finish in time."
+    assert run_result, "Workflow runner exited without returning a status."
+    status = run_result[0]
     assert status == "success"
     record = db.get_execution(execution_id)
     assert record["status"] == "success"

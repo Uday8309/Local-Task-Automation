@@ -631,7 +631,7 @@ def interpret_task(
 
 
 # ---------------------------------------------------------------------------
-# Optional local-Ollama mode (B3)
+# Optional configurable Ollama-endpoint mode (B3)
 # ---------------------------------------------------------------------------
 def offer_ollama_proposal(
     endpoint: str,
@@ -643,14 +643,15 @@ def offer_ollama_proposal(
     expected: str = "",
     default_timeout: int = 30,
 ) -> Tuple[Optional[NLResult], List[str]]:
-    """Try a local model, returning (NLResult | None, errors).
+    """Try the configured model endpoint, returning (NLResult | None, errors).
 
     The model may only produce canonical instruction lines; those are fed
     through the SAME deterministic parser + validator as manual input, and
     anything the validator rejects becomes manual-review steps. "MANUAL:"
     lines from the model are preserved as manual steps. Only the task text
-    and user-supplied context are sent to the model - never passwords,
-    cookies, session tokens or other secrets (none exist at this layer).
+    and user-supplied context are sent as provided to the configured endpoint.
+    This function does not detect or remove secrets from that text; callers
+    should review it before enabling the model request.
     """
     errors: List[str] = []
     try:

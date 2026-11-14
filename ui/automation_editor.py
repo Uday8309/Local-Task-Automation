@@ -182,7 +182,7 @@ def _metadata_form(db: Database, settings: Settings, editing: Workflow | None) -
                 "Folder (used for my ... folder references)",
                 key=_editor_key("edit_nl_folder", editing_id))
             use_ollama = st.checkbox(
-                "Use local Ollama model (optional, falls back automatically)",
+                "Use configured Ollama endpoint (optional, falls back automatically)",
                 value=False,
                 key=_editor_key("edit_nl_ollama", editing_id),
             )
@@ -321,7 +321,7 @@ def _preview(result: ParseResult) -> None:
     st.subheader("1. Extracted instructions")
     source_mode = st.session_state.get("nl_source_mode", "")
     if source_mode:
-        label = "local Ollama model" if source_mode == "ollama" else "deterministic parser"
+        label = "configured Ollama endpoint" if source_mode == "ollama" else "deterministic parser"
         st.caption(f"Generated via {label}.")
     understood = st.session_state.get("nl_understood", []) or []
     clarifications = st.session_state.get("nl_clarifications", []) or []
@@ -454,6 +454,8 @@ def _actions(db: Database, result: ParseResult, editing: Workflow | None) -> Non
     """Validation summary and save buttons."""
     workflow = result.workflow
     st.subheader("3. Validate & save")
+    editing_id = st.session_state.get("editing_workflow_id")
+    _sync_step_widgets_to_workflow(workflow, editing_id)
     errors = validate_workflow(workflow)
 
     if errors:
@@ -467,7 +469,6 @@ def _actions(db: Database, result: ParseResult, editing: Workflow | None) -> Non
     if col1.button("✅ Validate again", use_container_width=True):
         st.rerun()
 
-    editing_id = st.session_state.get("editing_workflow_id")
     save_disabled = bool(errors)
     if col2.button(
         "💾 Save workflow", type="primary", use_container_width=True, disabled=save_disabled
@@ -484,7 +485,12 @@ def _actions(db: Database, result: ParseResult, editing: Workflow | None) -> Non
                          "the local library. It may have been deleted.")
                 return
             workflow.created_at = original.created_at
-        _sync_step_widgets_to_workflow(workflow, editing_id)
+        errors = validate_workflow(workflow)
+        if errors:
+            st.error("This workflow cannot be saved:")
+            for error in errors:
+                st.caption(f"• {error}")
+            return
         db.save_workflow(workflow)
         st.session_state.parse_result = None
         st.session_state.editing_workflow_id = None
@@ -507,4 +513,3 @@ def _actions(db: Database, result: ParseResult, editing: Workflow | None) -> Non
 
     with st.expander("📄 Workflow YAML preview"):
         st.code(workflow.to_yaml(), language="yaml")
-

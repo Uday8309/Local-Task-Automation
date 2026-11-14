@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .desktop_engine import (
     MAX_COORDINATE,
@@ -44,22 +44,129 @@ SENSITIVE_TEXT_RE = (
 # Per-step timeout bound for desktop actions (seconds).
 MAX_DESKTOP_STEP_TIMEOUT = 60
 
+_RISKY_ACTION_REASONS = {
+    # Root confinement limits where a folder can be created, but creation
+    # still changes local state and therefore remains approval-gated.
+    "create_folder": "folder creation changes the local filesystem",
+    "click": "browser clicks can submit forms or change remote state",
+    "fill": "browser fields can save or transmit entered data",
+    "select_option": "browser selections can change remote state",
+    "check": "browser checkboxes can change remote state",
+    "uncheck": "browser checkboxes can change remote state",
+    "wait_for_download": "downloads write externally supplied data to disk",
+    "copy_file": "file copies can overwrite existing local data",
+    "move_file": "moving files changes their location",
+    "rename_file": "renaming files changes their location or name",
+    "write_csv": "CSV output writes data to the local filesystem",
+    "desktop_click": "desktop clicks can change application or system state",
+    "desktop_double_click": "desktop clicks can change application or system state",
+    "desktop_type": "desktop typing can change application or system state",
+    "desktop_press": "desktop key presses can change application or system state",
+}
+
+_URL_MUTATION_INDICATORS = SENSITIVE_KEYWORDS + (
+    "create",
+    "update",
+    "edit",
+    "modify",
+    "patch",
+    "put",
+    "post",
+    "cancel",
+    "refund",
+    "subscribe",
+    "unsubscribe",
+    "activate",
+    "deactivate",
+    "archive",
+    "overwrite",
+    "reset",
+    "save",
+    "upload",
+    "logout",
+)
+
+# Avoid unbounded decoding of attacker-controlled URL strings. If this limit
+# is reached while another valid escape remains, the URL is treated as risky.
+_MAX_URL_DECODE_PASSES = 8
+
+
+def _normalize_url_risk_context(url: str) -> Tuple[str, bool]:
+    """Return normalized URL components and whether decoding was bounded.
+
+    URL parsing and percent decoding are used only to classify likely risk;
+    they do not establish that a remote endpoint is safe. Repeated decoding
+    catches nested escapes while a fixed limit prevents unbounded work.
+    """
+    parsed = urlparse(url)
+    components = " ".join(
+        (parsed.netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+    decoded = components
+    for _ in range(_MAX_URL_DECODE_PASSES):
+        next_value = unquote(decoded)
+        if next_value == decoded:
+            break
+        decoded = next_value
+    else:
+        # A further successful decode may reveal an indicator. Fail
+        # conservatively rather than silently leaving a deeply encoded URL.
+        if unquote(decoded) != decoded:
+            return "", True
+    normalized = re.sub(r"[^a-z0-9]+", " ", decoded.lower())
+    return normalized, False
+
 
 def workflow_has_desktop_steps(workflow: Workflow) -> bool:
     """True when the workflow drives the Windows desktop."""
     return bool(workflow.desktop_steps)
 
 
-def step_needs_extra_approval(step: Step) -> bool:
-    """True when a desktop step requires additional user confirmation.
+def classify_step_risk(step: Step) -> str:
+    """Return why a step requires approval, or an empty string if low risk.
 
-    Destructive or account-affecting desktop actions (deleting, payments,
-    publishing, account changes...) must be flagged ``sensitive`` so the
-    runner pauses for approval before executing them.
+    Action-level rules cover operations whose effects cannot be established
+    safely from workflow-authored descriptions. Navigation remains unflagged
+    unless its URL components or step details contain a clear mutation
+    indicator. URL indicators are conservative signals, not a way to prove a
+    destination is safe: a site can mutate state on an ordinary-looking URL.
     """
-    haystack = f"{step.description} {step.value}".lower()
-    return any(re.search(rf"\b{re.escape(word)}\b", haystack)
-               for word in SENSITIVE_KEYWORDS)
+    reason = _RISKY_ACTION_REASONS.get(step.action, "")
+    if step.action in ("filter_rows", "select_columns") and (step.url or "").strip():
+        reason = "CSV output writes data to the local filesystem"
+    if reason:
+        return reason
+
+    if step.action == "open_url":
+        navigation_url = (step.url or step.target or "").strip()
+        url_context, decode_limit_reached = _normalize_url_risk_context(
+            navigation_url
+        )
+        if decode_limit_reached:
+            return "navigation URL contains excessively encoded content"
+        if any(
+            re.search(
+                rf"(?:^|\s){re.escape(word)}(?:$|\s)",
+                url_context,
+            )
+            for word in _URL_MUTATION_INDICATORS
+        ):
+            return "navigation URL indicates a potentially state-changing operation"
+
+    context = " ".join(
+        (step.description, step.target, step.value, step.url)
+    ).lower()
+    if any(
+        re.search(rf"\b{re.escape(word)}\b", context)
+        for word in SENSITIVE_KEYWORDS
+    ):
+        return "step details indicate a potentially sensitive operation"
+    return ""
+
+
+def step_needs_extra_approval(step: Step) -> bool:
+    """True when backend risk classification requires user approval."""
+    return bool(classify_step_risk(step))
 
 
 def validate_url(url: str) -> Tuple[bool, str]:
@@ -171,6 +278,13 @@ def validate_step(step: Step) -> List[str]:
             errors.append(f"{label}: write_csv requires an output path.")
     elif action in DESKTOP_ACTIONS:
         errors.extend(validate_desktop_step(step, label))
+    if action not in DESKTOP_ACTIONS:
+        risk = classify_step_risk(step)
+        if risk and not step.sensitive:
+            errors.append(
+                f"{label}: {risk}; mark this step sensitive to require "
+                "execution-bound approval."
+            )
     return errors
 
 
@@ -247,12 +361,12 @@ def validate_desktop_step(step: Step, label: str = "") -> List[str]:
             errors.append(
                 f"{label}: desktop_verify_window requires a window title fragment.")
 
-    # Additional-approval gate: destructive desktop actions must be flagged.
-    if not step.sensitive and step_needs_extra_approval(step):
+    risk = classify_step_risk(step)
+    if risk and not step.sensitive:
         errors.append(
-            f"{label}: this desktop action looks destructive or "
-            "account-affecting - it must be marked sensitive so the user "
-            "confirms it before execution.")
+            f"{label}: {risk}; mark this step sensitive to require "
+            "execution-bound approval."
+        )
     return errors
 
 

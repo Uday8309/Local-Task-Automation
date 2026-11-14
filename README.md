@@ -3,11 +3,13 @@
 A local-first desktop application that automates repetitive day-to-day
 computer tasks by following your own documentation. Create automations from
 TXT/Markdown/YAML instructions, review and edit the generated steps, run
-them in a real browser, and track every execution — entirely on your own
-machine.
+them in a real browser, and track executions with local history.
 
-**No paid APIs. No hosted AI. No telemetry. Your data never leaves this
-computer.**
+Core parsing runs locally, and app data defaults to directories on this
+computer. Browser workflows communicate with the websites they visit and may
+submit values you enter. If enabled, model-assisted creation sends task text
+and its URL/folder context to the configured Ollama endpoint, which may be
+remote. Review workflow steps and destinations before execution.
 
 ---
 
@@ -38,14 +40,23 @@ computer.**
 - **Approval gates**: every run requires an explicit approval checkbox, and
   sensitive steps (pay/send/publish/delete/…) pause for a second,
   per-step approval.
-- **Local storage**: SQLite for metadata and history, YAML for workflows,
-  log files and screenshots under a configurable data directory.
+- **Backend action-risk checks**: state-changing browser interactions,
+  downloads, file copy/move/rename operations, CSV writes, desktop input, and
+  sensitive operations identified in step details require the per-step
+  approval flag. Validation enforces this for parsed, edited, imported,
+  manually started, and scheduled workflows; an unchecked or missing flag
+  blocks execution.
+- **Local storage**: SQLite for metadata, workflow definitions and history;
+  YAML workflow mirrors, logs, screenshots and browser profile data under a
+  configurable data directory. Download files may use a separately configured
+  folder.
 - **Teach by Demonstration**: demonstrate a task once in an isolated,
   recording browser window and convert the captured actions into an
   editable, validated workflow (see *Teach a Task* below).
 - **Settings**: download folder, browser engine, headless/visible mode,
   timeouts, retries, screenshot/log options, permitted directories, and an
-  optional local **Ollama** endpoint (the app works fully without it).
+  optional configurable **Ollama** endpoint (defaults to localhost; the app
+  works fully without it).
 - **Schedules**: one-time, daily and weekly runs of saved workflows with an
   explicit timezone, restart recovery, missed-run policy, duplicate/overlap
   prevention, per-run revalidation, and a block (never bypass) on workflows
@@ -59,29 +70,99 @@ computer.**
 
 ## Requirements
 
-- Python 3.11+ (tested on Python 3.14, Windows)
+- Verified environment: CPython 3.14.0 on Windows 11. This is the only
+  Python/platform combination verified by the current project environment;
+  other Python versions and operating systems are unverified.
+- Runtime packages are pinned in `requirements.txt`; pytest and its additional
+  test dependencies are pinned in `requirements-dev.txt`.
+- The Playwright Python package is pinned to 1.63.0. Its bundled browser
+  manifest requires Chromium revision 1243 (Chrome for Testing 153.0.8010.12).
+  Install that browser separately with the command below.
 - ~500 MB disk for the virtualenv and the Chromium browser
 
 ## Installation
 
 ```powershell
 cd local-task-automation
+python --version  # must report 3.14.0
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+For development and tests, install the runtime lock plus pinned test
+dependencies:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
+
+Install the browser separately. The Playwright version in the runtime lock
+selects the Chromium revision listed above:
+
+```powershell
 .\.venv\Scripts\python.exe -m playwright install chromium
 ```
 
-On macOS/Linux use `.venv/bin/python` instead.
+The test environment uses the same Python and packages. Install
+`requirements-dev.txt` to reproduce its Python dependency versions. Browser
+tests additionally require the separately installed Chromium browser.
+
+The requirements files pin package versions using the installed versions from
+the verified `.venv` and its required dependency metadata. They do not pin
+artifact hashes, pip itself, or the package-index mirror, so they are version
+locks rather than hash-verified supply-chain locks. Do not update versions
+silently; review and verify changes to the runtime and test locks together.
+Package or browser installation requires access to the configured download
+sources.
 
 ## Starting the application
 
 ```powershell
 cd local-task-automation
-.\.venv\Scripts\python.exe -m streamlit run app.py
+.\.venv\Scripts\python.exe scripts\start_app.py
 ```
 
 Then open <http://localhost:8501>. The server binds to `127.0.0.1` only
 (see `.streamlit/config.toml`) — it is never exposed to the public internet.
+Stop it with `.\.venv\Scripts\python.exe scripts\stop_app.py` or the
+**Stop Task Automation Studio** shortcut. The launcher requests coordinated
+runner/scheduler shutdown first and force-terminates only if its bounded
+grace period expires; that fallback is reported as potentially interrupting
+unfinished work. Starting `app.py` directly with Streamlit bypasses this
+process-level shutdown coordination.
+
+### Optional local thread-stack diagnostic
+
+For a future local diagnostic session only, set
+`LTA_THREAD_STACK_DIAGNOSTICS=1` before launching the app. The app then watches
+`<active data dir>/diagnostics/thread-dump.trigger` (default data directory:
+`<project>/.app_data`); create that empty file to request
+one snapshot. The trigger is consumed, and all available Python thread stacks
+and thread names are appended to
+`<active data dir>/diagnostics/thread-dumps.log`. For example, in PowerShell:
+
+```powershell
+$env:LTA_THREAD_STACK_DIAGNOSTICS = "1"
+.\.venv\Scripts\python.exe scripts\start_app.py
+```
+
+In a second local PowerShell window, from the project directory
+(the `.app_data\...` example below applies when `LTA_DATA_DIR` is unset
+or points to the default directory; with a customized `LTA_DATA_DIR`,
+create the trigger under that configured directory instead):
+
+```powershell
+New-Item -ItemType File -Path .app_data\diagnostics\thread-dump.trigger
+```
+
+This diagnostic is disabled by default, is triggered only by a local file, and
+does not add a UI control or network endpoint. The dump contains Python stack
+locations and thread metadata, not local variable values; keep it local and
+review it before sharing. A `lta-runner` stack ending in logger handler
+flush/close would support investigating that cleanup path; a stack in another
+engine cleanup call or thread teardown would point elsewhere. The capture
+identifies where the thread was at snapshot time and does not itself prove why
+it is blocked.
 
 ## Running the tests
 
@@ -156,6 +237,27 @@ The rest of the scheduling behaviour is unchanged:
   scheduled. Run such workflows manually.
 - Runs left mid-flight by an application stop are recorded as
   *interrupted* on the next start.
+
+### Action risk and approval enforcement
+
+Risk classification is enforced by backend workflow validation, not just by
+the editor's `Sensitive` checkbox. Browser clicks and form changes, downloads,
+file copy/move/rename operations, folder creation, CSV outputs, desktop
+clicks/typing/key presses, and step details that indicate a sensitive
+operation require the `sensitive` flag. Ordinary-looking `open_url`
+navigation remains usable, while clear mutation indicators in the URL path or
+query (such as `submit`, `delete`, `update`, or `checkout`) require approval.
+This keyword policy is conservative but cannot determine the behavior of
+every destination; an application may mutate state on an ordinary-looking
+URL, so review destinations before running them. File operations, including
+folder creation, remain confined to configured allowed roots.
+
+Manually started workflows pause at each flagged step for execution-bound
+approval. The scheduler rejects flagged workflows rather than trying to
+obtain interactive approval. Parsed instructions can be automatically marked;
+imports, editor saves, and direct database persistence reject an invalid
+unflagged risky step. Read-only verification, listing, and data-reading
+actions remain available without per-step approval.
 
 ### Server and desktop-session requirements
 
@@ -390,29 +492,61 @@ Use **Settings → Data management** to delete execution history and
 screenshots.
 
 
+## Privacy and data handling
+
+- By default, workflow definitions, step values, execution history and
+  settings are stored in the app data directory on this computer, using SQLite
+  and mirrored YAML files. Logs, screenshots and persistent browser-profile
+  data are also stored under configured paths; screenshots can show page or
+  desktop content. The app data directory, browser profile and download folder
+  are configurable and can point elsewhere.
+- Browser workflows make HTTP/HTTPS requests to their destinations. Websites
+  may also make their own requests. Entered values can be sent when a workflow
+  submits a form or otherwise interacts with a page. URL risk checks are
+  heuristics and cannot prove that a destination or endpoint is safe.
+- The optional Plain English Ollama flow sends the task text and supplied
+  URL/folder context to the configured endpoint. The default is
+  `http://localhost:11434`, but the endpoint setting is editable; a remote
+  endpoint receives that content, and its hosting and privacy practices depend
+  on the service and its operator. The connection check also contacts the
+  configured endpoint.
+- The Streamlit UI binds to localhost and Streamlit usage statistics are
+  disabled in `.streamlit/config.toml`. These settings do not restrict browser
+  workflow traffic or traffic to a configured model endpoint.
+- Review workflow steps and destinations before execution, especially before
+  entering information or approving a sensitive action.
+
 ## Security model
 
 - Only `http://` and `https://` URLs are accepted; `file://`,
   `javascript:`, `data:` etc. are rejected.
 - File operations are confined to configured directories; paths that escape
   (via `..`, symlinks, absolute paths) are rejected.
-- Credentials are never stored, and sensitive form values are masked in
-  logs. Secrets stay out of workflow files.
+- Workflow step values are persisted with workflow definitions. Execution
+  logs apply best-effort redaction for common password/token patterns; do not
+  rely on this to remove every sensitive value. Avoid embedding reusable
+  credentials in workflows.
 - No arbitrary shell/code execution: documentation maps only to the
   whitelisted actions above.
-- Sensitive actions pause for explicit approval; nothing is submitted,
-  paid, sent, published or deleted without you.
+- Recognized sensitive steps require explicit per-step approval before
+  execution. Risk checks are heuristic and cannot guarantee that every
+  site-side change or submission will be identified.
 - No authentication bypass: CAPTCHA, MFA and login flows must be completed
   by you in the visible browser (a persistent local profile keeps your
   session between runs without ever extracting cookies or tokens).
-- The app binds to localhost, sends no telemetry, and uses no hosted APIs.
+- Streamlit usage statistics are disabled. No other application-level
+  analytics integration was found in the inspected source; this does not
+  prevent browser workflows or the configured model endpoint from making
+  network requests.
 
 ## Optional Ollama integration
 
-Settings → Ollama: enable it and point to your local endpoint (default
-`http://localhost:11434`). A *Check connection* button reports whether the
-endpoint and model are available. Ollama is never required: if it is
-unavailable, the app behaves exactly the same.
+Settings → Ollama: enable it and configure an endpoint (default
+`http://localhost:11434`). A *Check connection* button contacts that endpoint
+to check availability. When Ollama assists Plain English creation, the task
+text and URL/folder context are sent to it. Ollama is optional; if unavailable,
+the app falls back to deterministic parsing. The configured service determines
+how received content is hosted and handled.
 
 ## Limitations (v1)
 
@@ -420,6 +554,12 @@ unavailable, the app behaves exactly the same.
 - Schedules only fire while the application is running; missed runs are
   caught up within 60 minutes or recorded as missed (documented policy in
   `automation/scheduler.py`).
+- Active scheduled-occurrence claims with uncertain outcomes are shown on the
+  Schedules page for explicit operator review. Resolution requires confirmation
+  and a reason; completed/failed decisions require matching execution evidence.
+  Confirming that a workflow never started releases the claim but does not replay
+  the same occurrence timestamp; edit the schedule to create a new occurrence
+  for a retry.
 - Workflows with sensitive steps (payments, credentials, send/publish/delete)
   are blocked from unattended scheduled runs — the schedule is disabled
   rather than bypassing approval.
@@ -442,7 +582,7 @@ local-task-automation/
     app.py                     # Streamlit entry point
     requirements.txt
     README.md
-    .streamlit/config.toml     # localhost-only, no telemetry
+    .streamlit/config.toml     # localhost bind; Streamlit usage stats disabled
     config/settings.yaml       # default configuration
     automation/                # core package (no UI code)
         models.py              # workflow/step schema
@@ -461,7 +601,7 @@ local-task-automation/
         generator.py           # captured actions -> workflow schema
         builder.py             # visual workflow builder (step catalog + logic)
         settings_store.py      # local settings
-        ollama_client.py       # optional local AI
+        ollama_client.py       # optional configurable Ollama endpoint
     ui/                        # Streamlit pages
         dashboard.py
         automation_editor.py

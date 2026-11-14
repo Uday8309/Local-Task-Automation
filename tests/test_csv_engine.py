@@ -9,6 +9,7 @@ All tests use temporary directories and generated sample data only.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -184,6 +185,31 @@ def test_write_csv_overwrite_when_approved(engine, allowed_dir):
     assert out.read_text(encoding="utf-8").splitlines()[0] == "Product,Quantity,Price"
 
 
+def test_write_csv_rejects_hard_link_to_outside_file(
+    engine, allowed_dir, tmp_path
+):
+    outside = tmp_path / "outside.csv"
+    alias = allowed_dir / "outside-alias.csv"
+    outside.write_text("original outside contents\n", encoding="utf-8")
+    try:
+        os.link(outside, alias)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"filesystem cannot create hard links: {exc}")
+    try:
+        if outside.stat().st_nlink < 2:
+            pytest.skip("filesystem does not report hard-link counts")
+    except (OSError, AttributeError) as exc:
+        pytest.skip(f"filesystem hard-link metadata is unavailable: {exc}")
+
+    rows = [{"Product": "Replacement", "Quantity": "1", "Price": "9"}]
+    with pytest.raises(CsvEngineError, match="multiple hard links"):
+        engine.write_csv(rows, str(alias), allow_overwrite=True)
+
+    assert outside.read_text(encoding="utf-8") == "original outside contents\n"
+    assert alias.read_text(encoding="utf-8") == "original outside contents\n"
+    assert not list(allowed_dir.glob(".lta-csv-*"))
+
+
 def test_write_csv_rejects_existing_output_equal_to_input(engine, sample_csv):
     # sample_csv already exists, so writing to it without approval must be
     # rejected (input-overwrite protection), not silently clobbered.
@@ -278,4 +304,3 @@ def test_filter_rows_text_ordering(allowed_dir):
     eng = CsvEngine(allowed_roots=[allowed_dir], default_root=allowed_dir)
     result = eng.filter_rows(str(src), 'gt(Name, "banana")')
     assert result.row_count == 1  # only cherry      
- 

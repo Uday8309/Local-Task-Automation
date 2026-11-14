@@ -153,7 +153,7 @@ def test_save_and_reopen_preserves_identity(
 
     # Fresh page load, then open the saved workflow and edit it.
     at2 = _make_at(monkeypatch, tmp_path)
-    at2.selectbox(key="wfb_open").set_value("UI builder test").run()
+    at2.selectbox(key="wfb_open").set_value(saved_id).run()
     assert at2.session_state["wfb_meta"]["workflow_id"] == saved_id
     assert at2.session_state["wfb_meta"]["created_at"] == stored.created_at
     # Editing + saving must not create a duplicate workflow.

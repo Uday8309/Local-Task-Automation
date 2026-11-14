@@ -59,9 +59,10 @@ def render(db: Database, settings: Settings) -> None:
             value="; ".join(settings.allowed_directories),
         )
 
-        st.subheader("🤖 Optional Ollama (local AI)")
-        st.caption("Entirely optional. All core features work without Ollama; "
-                   "no data ever leaves this computer either way.")
+        st.subheader("🤖 Optional Ollama model endpoint")
+        st.caption("Optional. Core features work without Ollama. When enabled, "
+                   "Plain English task text and URL/folder context are sent "
+                   "to the configured endpoint, which may be remote.")
         o1, o2, o3 = st.columns([1, 2, 1])
         ollama_enabled = o1.checkbox("Enable Ollama assist", value=settings.ollama_enabled)
         ollama_endpoint = o2.text_input("Endpoint", value=settings.ollama_endpoint)

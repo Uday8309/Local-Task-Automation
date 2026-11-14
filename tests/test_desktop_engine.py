@@ -146,11 +146,11 @@ def _step(action, **kw) -> Step:
 
 @pytest.mark.parametrize("step", [
     _step("desktop_move", target="100,200"),
-    _step("desktop_click", target="10,10"),
-    _step("desktop_click", target="10,10", value="right"),
-    _step("desktop_double_click", target="5,5"),
-    _step("desktop_type", value="hello world"),
-    _step("desktop_press", value="ctrl+c"),
+    _step("desktop_click", target="10,10", sensitive=True),
+    _step("desktop_click", target="10,10", value="right", sensitive=True),
+    _step("desktop_double_click", target="5,5", sensitive=True),
+    _step("desktop_type", value="hello world", sensitive=True),
+    _step("desktop_press", value="ctrl+c", sensitive=True),
     _step("desktop_wait", value="2"),
     _step("desktop_screenshot", target="before"),
     _step("desktop_verify_window", target="Notepad"),
@@ -413,13 +413,36 @@ def _run(workflow: Workflow, settings: Settings, db: Database):
     db.create_execution(execution_id, workflow.workflow_id, workflow.name,
                         len(workflow.steps))
     r = WorkflowRunner(workflow, settings, db, state, logger)
+
+    def approve_sensitive_steps():
+        while True:
+            snapshot = state.snapshot()
+            if snapshot["status"] in ("success", "failed", "stopped", "rejected"):
+                return
+            if snapshot["status"] == "awaiting_approval":
+                state.give_approval(
+                    snapshot["execution_id"],
+                    snapshot["approval_request_id"],
+                    True,
+                )
+            time.sleep(0.01)
+
+    approver = threading.Thread(target=approve_sensitive_steps, daemon=True)
+    approver.start()
     status = r.run()
+    approver.join(timeout=5)
     return status, state, r
 
 
 def _dstep(action, **kw) -> Step:
     defaults = dict(step_id=f"s_{action}", action=action, timeout=15,
-                    retry_count=0)
+                    retry_count=0,
+                    sensitive=action in (
+                        "desktop_click",
+                        "desktop_double_click",
+                        "desktop_type",
+                        "desktop_press",
+                    ))
     defaults.update(kw)
     return Step(**defaults)
 
@@ -556,7 +579,9 @@ def test_sensitive_desktop_step_pauses_for_approval(settings: Settings,
         while time.monotonic() < deadline:
             snap = state.snapshot()
             if snap["status"] == "awaiting_approval":
-                state.give_approval(True)
+                assert state.give_approval(
+                    snap["execution_id"], snap["approval_request_id"], True
+                )
                 return
             time.sleep(0.02)
 
@@ -580,8 +605,25 @@ def test_sensitive_desktop_step_rejection_stops_run(settings: Settings,
                              save_to_file=False)
     db.create_execution("exec_rej", wf.workflow_id, wf.name, len(wf.steps))
     r = WorkflowRunner(wf, settings, db, state, logger)
-    state.give_approval(False)  # pre-reject; wait() returns immediately
-    status = r.run()
+    waiting = threading.Event()
+
+    class ApprovalEvent(threading.Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    state._approval = ApprovalEvent()
+    result = []
+    runner_thread = threading.Thread(target=lambda: result.append(r.run()))
+    runner_thread.start()
+    assert waiting.wait(timeout=5)
+    snapshot = state.snapshot()
+    assert state.give_approval(
+        snapshot["execution_id"], snapshot["approval_request_id"], False
+    )
+    runner_thread.join(timeout=5)
+    assert not runner_thread.is_alive()
+    status = result[0]
     assert status == "rejected"
     assert "type_text:should never run" not in FakeDesktop.instances[0].calls
 
@@ -719,6 +761,11 @@ def test_parser_click_at_coordinates_is_desktop_not_browser():
     actions = [s.action for s in result.workflow.steps]
     assert actions == ["desktop_click", "desktop_double_click",
                        "desktop_move", "desktop_press", "desktop_wait"]
+    assert all(
+        step.sensitive
+        for step in result.workflow.steps
+        if step.action in ("desktop_click", "desktop_double_click", "desktop_press")
+    )
     assert validate_workflow(result.workflow) == []
 
 
@@ -743,4 +790,6 @@ def test_backward_compat_browser_and_file_workflows_unchanged():
     assert "click" in actions
     assert "create_folder" in actions
     assert all(not a.startswith("desktop_") for a in actions)
+    click_steps = [step for step in result.workflow.steps if step.action == "click"]
+    assert click_steps and all(step.sensitive for step in click_steps)
     assert validate_workflow(result.workflow) == []

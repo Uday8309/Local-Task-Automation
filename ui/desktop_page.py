@@ -289,6 +289,7 @@ def _executor(workflow: Workflow, db: Database, settings: Settings) -> None:
             exec_id = RUNNER_SERVICE.start(
                 workflow, settings, db, desktop_approved=True)
             st.session_state.selected_execution = exec_id
+            st.session_state["execution_history_selection"] = exec_id
             st.rerun()
         except ValueError as exc:
             st.error(str(exc))

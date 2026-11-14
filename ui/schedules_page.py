@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, time
+import logging
+import sqlite3
 from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
-from automation.database import Database
+from automation.database import Database, classify_occurrence_evidence
 from automation.models import Workflow, new_id, now_iso
 from automation.scheduler import (
     KINDS,
@@ -37,10 +39,8 @@ def render(db: Database, settings: Settings) -> None:
         "60 minutes or recorded as missed."
     )
 
-    # Make sure the scheduler is running for this app session.
-    SCHEDULES_SERVICE.ensure_started(db, settings)
-
     _service_status(db, settings)
+    _unresolved_claims(db)
     workflows = db.list_workflows()
     if not workflows:
         st.info("Create an automation first - schedules run saved workflows.")
@@ -237,6 +237,197 @@ def _schedule_list(db: Database, workflows: List[Workflow]) -> None:
                 st.rerun()
             if d2.button("Cancel", key="del_no"):
                 st.session_state.pop("confirm_delete_schedule", None)
+                st.rerun()
+
+
+def _unresolved_claims(db: Database) -> None:
+    """Show active occurrence claims and require audited operator resolution."""
+    st.subheader("⚠️ Unresolved scheduled occurrences")
+    claims = db.list_unresolved_occurrence_claims()
+    if not claims:
+        st.caption("No active unresolved occurrence claims.")
+        return
+
+    for claim in claims:
+        claim["evidence"] = classify_occurrence_evidence(claim["runs"])
+
+    pending = st.session_state.get("pending_claim_resolution")
+    pending_claim = next(
+        (claim for claim in claims if str(claim["claim_id"]) == (
+            str(pending["claim_id"]) if pending else ""
+        )),
+        None,
+    )
+    if pending and (
+        pending_claim is None
+        or pending_claim["evidence"]["kind"] != pending["resolution"]
+    ):
+        st.session_state.pop("pending_claim_resolution", None)
+        pending = None
+
+    for claim in claims:
+        linked_runs = claim["runs"]
+        evidence = claim["evidence"]
+        resolution = evidence["kind"]
+        labels = {
+            "not_started": "Confirmed not started",
+            "completed": "Confirmed completed execution",
+            "failed": "Confirmed execution failure",
+            "uncertain": "Uncertain — resolution is not permitted",
+        }
+
+        schedule_name = claim["schedule_name"] or "‹deleted workflow›"
+        with st.expander(
+            f"{schedule_name} — claim {claim['claim_id']}", expanded=True
+        ):
+            st.markdown(f"**Evidence:** {labels[resolution]}")
+            st.caption(evidence["reason"])
+            st.write(f"Schedule: {schedule_name}")
+            st.code(claim["schedule_id"], language=None)
+            st.write(f"Occurrence: {claim['next_run_at']}")
+            st.write(f"Claim status: {claim['status']}")
+            st.write(f"Claimed at: {claim['claimed_at']}")
+            st.write(
+                f"Schedule updated at: {claim['schedule_updated_at'] or '—'}"
+            )
+            if linked_runs:
+                for run in linked_runs:
+                    st.markdown(
+                        f"**Schedule run:** `{run['schedule_run_id']}` · "
+                        f"status `{run['run_status']}`"
+                    )
+                    st.write(
+                        f"Execution: `{run['execution_id'] or '—'}` · "
+                        f"status `{run['execution_status'] or '—'}`"
+                    )
+                    if run["execution_started_at"] or run["actual_start"]:
+                        st.write(
+                            "Started: "
+                            f"{run['execution_started_at'] or run['actual_start']}"
+                        )
+                    if run["execution_finished_at"] or run["actual_end"]:
+                        st.write(
+                            "Finished: "
+                            f"{run['execution_finished_at'] or run['actual_end']}"
+                        )
+                    reason = run["execution_error"] or run["message"]
+                    if reason:
+                        st.caption(f"Recorded reason: {reason}")
+                    if run["execution_summary"]:
+                        st.caption(f"Execution summary: {run['execution_summary']}")
+            else:
+                st.caption("No schedule-run record is linked to this claim.")
+
+            if resolution == "not_started":
+                if st.button(
+                    "Confirm workflow was not started",
+                    key=f"claim_not_started_{claim['claim_id']}",
+                ):
+                    st.session_state.pending_claim_resolution = {
+                        "claim_id": str(claim["claim_id"]),
+                        "resolution": "not_started",
+                    }
+                    st.rerun()
+            elif resolution == "completed":
+                if st.button(
+                    "Confirm execution completed",
+                    key=f"claim_completed_{claim['claim_id']}",
+                ):
+                    st.session_state.pending_claim_resolution = {
+                        "claim_id": str(claim["claim_id"]),
+                        "resolution": "completed",
+                    }
+                    st.rerun()
+            elif resolution == "failed":
+                if st.button(
+                    "Confirm execution failed",
+                    key=f"claim_failed_{claim['claim_id']}",
+                ):
+                    st.session_state.pending_claim_resolution = {
+                        "claim_id": str(claim["claim_id"]),
+                        "resolution": "failed",
+                    }
+                    st.rerun()
+            else:
+                st.warning(
+                    "This occurrence remains uncertain. Keep its claim active; "
+                    "no resolution action is available."
+                )
+
+    resolutions = db.list_occurrence_claim_resolutions(limit=20)
+    if resolutions:
+        with st.expander("Recent operator resolutions"):
+            st.dataframe(
+                [
+                    {
+                        "schedule": row["schedule_name"] or row["schedule_id"],
+                        "schedule ID": row["schedule_id"],
+                        "occurrence": row["next_run_at"],
+                        "resolution": row["resolution"],
+                        "claim status": row["status"],
+                        "resolved at": row["resolved_at"],
+                        "reason": row["reason"],
+                    }
+                    for row in resolutions
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    pending = st.session_state.get("pending_claim_resolution")
+    if pending:
+        resolution = pending["resolution"]
+        labels = {
+            "not_started": "confirmed not started",
+            "completed": "confirmed completed",
+            "failed": "confirmed failed",
+        }
+        st.warning(
+            f"Resolve claim {pending['claim_id']} as "
+            f"**{labels.get(resolution, 'unknown')}**. This decision is recorded "
+            "with your reason. Resolving a claim does not automatically replay "
+            "its occurrence."
+        )
+        if resolution == "not_started":
+            st.info(
+                "The original occurrence timestamp remains protected by duplicate "
+                "prevention. To retry, edit the schedule to create a new occurrence."
+            )
+        reason = st.text_area(
+            "Operator reason",
+            key=f"claim_resolution_reason_{pending['claim_id']}",
+        )
+        confirmed = st.checkbox(
+            f"I confirm this occurrence is {labels.get(resolution, 'resolved')}.",
+            key=f"claim_resolution_confirm_{pending['claim_id']}",
+        )
+        confirm_column, cancel_column = st.columns(2)
+        confirm_resolution = confirm_column.button(
+            "Confirm and record resolution",
+            disabled=not confirmed or not reason.strip(),
+            key=f"claim_resolution_submit_{pending['claim_id']}",
+        )
+        cancel_resolution = cancel_column.button(
+            "Cancel",
+            key=f"claim_resolution_cancel_{pending['claim_id']}",
+        )
+        if cancel_resolution:
+            st.session_state.pop("pending_claim_resolution", None)
+            st.rerun()
+        if confirm_resolution:
+            try:
+                db.resolve_occurrence_claim(
+                    pending["claim_id"], resolution, reason
+                )
+            except (ValueError, sqlite3.Error) as exc:
+                logging.getLogger(__name__).exception(
+                    "Could not resolve occurrence claim %s.",
+                    pending["claim_id"],
+                )
+                st.error(f"Could not resolve claim: {exc}")
+            else:
+                st.session_state.pop("pending_claim_resolution", None)
+                st.success("Occurrence resolution recorded.")
                 st.rerun()
 
 

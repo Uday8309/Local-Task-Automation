@@ -27,3 +27,30 @@ Thumbs.db
 
 # Historical in-project snapshots (superseded by release checkpoints + git)
 .checkpoint_*/
+
+# Credentials and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local databases and backups
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Temporary pytest workspaces
+.pytest-temp*/
+.pytest_cache/
+
+# Diagnostic output files
+pytest_*.txt
+test_output.txt
+test_results.txt
+test_final.txt
+collect.txt
+diff_ui.txt
+results.txt
+run1.txt

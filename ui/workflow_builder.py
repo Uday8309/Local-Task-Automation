@@ -22,10 +22,10 @@ import streamlit as st
 
 from automation import builder as B
 from automation.database import Database
-from automation.models import Workflow
+from automation.models import Step, Workflow
 from automation.runner import RUNNER_SERVICE
 from automation.settings_store import Settings
-from automation.validator import summarize_actions
+from automation.validator import classify_step_risk, summarize_actions
 
 _CONFIRM_REMOVE_KEY = "wfb_confirm_remove"
 
@@ -73,10 +73,22 @@ def _open_toolbar(db: Database) -> None:
         c1, c2, c3 = st.columns([3, 2, 1])
         existing = db.list_workflows()
         if existing:
-            names = ["(new workflow)"] + [w.name for w in existing]
-            choice = c2.selectbox("Open existing", names, key="wfb_open")
-            if choice != "(new workflow)":
-                wf = next(w for w in existing if w.name == choice)
+            by_id = {workflow.workflow_id: workflow for workflow in existing}
+            labels = _workflow_option_labels(existing)
+            options = [None, *by_id]
+            if st.session_state.get("wfb_open") not in options:
+                st.session_state["wfb_open"] = None
+            selected_id = c2.selectbox(
+                "Open existing",
+                options=options,
+                format_func=lambda workflow_id: (
+                    "(new workflow)" if workflow_id is None
+                    else labels[workflow_id]
+                ),
+                key="wfb_open",
+            )
+            if selected_id is not None:
+                wf = by_id[selected_id]
                 if st.session_state.get("wfb_loaded_id") != wf.workflow_id:
                     _load_workflow(wf)
         if c1.button("➕ New workflow", key="wfb_new"):
@@ -261,17 +273,33 @@ def _add_step_form() -> None:
         "Description (shown in review before execution)",
         key="wfb_new_desc",
         value=B.ACTION_CATALOG.get(action, [{}])[0].get("label", action))
+    risk_preview = Step(
+        step_id="risk-preview",
+        action=action,
+        target=str(values.get("target", "")),
+        value=str(values.get("value", "")),
+        url=str(values.get("url", "")),
+        description=description,
+    )
+
+
+    risk_reason = classify_step_risk(risk_preview)
+    if risk_reason:
+        st.session_state["wfb_new_sens"] = True
     c1, c2 = st.columns([3, 1])
     sensitive = c1.checkbox(
-        "Sensitive (pause for approval)", value=False, key="wfb_new_sens",
-        help="Tick this for anything destructive or account-affecting; the "
-             "validator refuses to run such steps without it.")
+        "Sensitive (pause for approval)", value=bool(risk_reason),
+        key="wfb_new_sens",
+        disabled=bool(risk_reason),
+        help=(risk_reason or
+              "Tick this for anything destructive or account-affecting; "
+              "the validator refuses to run such steps without it."))
     if c2.button("➕ Add step", key="wfb_add_step", type="primary"):
         row: Dict[str, Any] = {
             "action": action,
             "description": description,
-            "sensitive": bool(sensitive) or B.suggest_sensitive(
-                description, str(values.get("value", ""))),
+            "sensitive": bool(sensitive) or bool(risk_reason)
+            or B.suggest_sensitive(description, str(values.get("value", ""))),
             "timeout": 30,
             # Desktop input actions and anything non-idempotent defaults to
             # zero retries; the validator enforces 0 for desktop inputs.
@@ -407,6 +435,8 @@ def _execute_block(db: Database, settings: Settings) -> None:
             exec_id = RUNNER_SERVICE.start(
                 wf, settings, db, desktop_approved=is_desktop)
             st.session_state.selected_execution = exec_id
+            st.session_state["execution_history_selection"] = exec_id
+            st.session_state.pop("run_workflow_id", None)
             st.rerun()
         except ValueError as exc:
             st.error(str(exc))
@@ -421,5 +451,16 @@ def _execute_block(db: Database, settings: Settings) -> None:
                 RUNNER_SERVICE.stop()
                 st.info("Stop requested.")
 
-
-
+def _workflow_option_labels(workflows) -> Dict[str, str]:
+    """Use stable IDs as values and disambiguate duplicate display names."""
+    counts: Dict[str, int] = {}
+    for workflow in workflows:
+        counts[workflow.name] = counts.get(workflow.name, 0) + 1
+    return {
+        workflow.workflow_id: (
+            f"{workflow.name} ({workflow.workflow_id})"
+            if counts[workflow.name] > 1
+            else workflow.name
+        )
+        for workflow in workflows
+    }

@@ -242,6 +242,8 @@ def _workflow_card(wf: Workflow, last, db: Database) -> None:
 
         b1, b2, b3, b4, b5 = c2.columns(5)
         if b1.button("▶️", key=f"run_{wf.workflow_id}", help="Run"):
+            st.session_state.pop("selected_execution", None)
+            st.session_state.pop("execution_history_selection", None)
             st.session_state.run_workflow_id = wf.workflow_id
             st.session_state.nav_request = "Execution Monitor"
             st.rerun()

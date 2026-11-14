@@ -104,10 +104,79 @@ run; not rerun for this closure. Baseline tag `v1.0` remains at
 `b841d5f`.
 
 **Remaining release-readiness gaps (accepted, non-blocking):**
-- Live 9-page Streamlit smoke: no in-tree runnable script
-  (AppTests only; historical manual runs).
+- Live 9-page Streamlit server smoke: still manual (AppTests only;
+  historical manual runs for live navigation).
 - Real desktop mouse/keyboard: mocked-only by design, never
   exercised live.
 
+**9-page AppTest smoke — completed 2026-10-20 (isolated, render-only):**
+- Test file: `tests/test_all_pages_smoke.py`
+- Result: `10 passed in 6.90s`
+  (`pytest tests/test_all_pages_smoke.py -q`).
+- Coverage: nine page render entry points (`ui/dashboard`,
+  `ui/automation_editor`, `ui/workflow_builder`, `ui/teach_page`,
+  `ui/desktop_page`, `ui/automation_library`, `ui/execution_monitor`,
+  `ui/schedules_page`, `ui/settings_page`) plus the `app.py`
+  dashboard-routing smoke.
+- Isolation: temporary `LTA_DATA_DIR` per test, verified distinct from
+  the real `.app_data` before any database open.
+- Safeguards: render-only; no workflow runs, process operations, real
+  desktop input, or changes to existing app data.
+- Limitations: does not validate live server navigation (covered
+  separately below), CSS/layout in a browser, live scheduler/recorder
+  paths, or real desktop mouse/keyboard automation.
+
+## Live Streamlit Browser Smoke (2026-10-20)
+
+- 9/9 pages navigated in headless Chromium and rendered without
+  exceptions (Dashboard, Create Automation, Workflow Builder,
+  Teach a Task, Desktop Automation, Automation Library,
+  Execution Monitor, Schedules, Settings).
+- The server used a verified isolated temporary data directory
+  outside the project and `.app_data` (sidebar `Data:` path
+  confirmed at runtime; sidebar state Idle).
+- Port 8501 was free before launch; the owned server process
+  (verified parent/child via Windows process inspection) was stopped
+  afterward and the port was no longer listening.
+- Read-only smoke: no workflow execution, save, approval, schedule
+  creation, recording, deletion, or stop controls were clicked.
+- The temporary directory was intentionally left intact.
+- Limitations: headless-only (no visible-browser CSS/pixel validation
+  or cross-browser coverage); fresh DB only (no existing-data
+  migration validation); no execution, retry, downloads, scheduler
+  firing, recorder capture, approval, desktop input, concurrency, or
+  restart-recovery testing.
+
 **Authorization scope of this note: none.** This note authorizes no
 implementation, staging, commit, or tag change.
+
+## Runner-hang investigation closeout — 2026-10-20
+
+**Disposition: not reproduced in the isolated run; original root cause
+unconfirmed.**
+
+The isolated diagnostic app used its own local data directory and CSV files.
+Workflow `runner_diag_csv_20261019_1220` (`wf_06b32d69f9b4`) ran once as
+execution `exec_961d0cab8b97`. Its isolated SQLite record reports terminal
+`success`, no error, and `2/2 steps succeeded`; both step-result records are
+successful. The isolated output contained the header and the expected
+`Notebook` and `Folder` rows, with `Pen` excluded.
+
+Immediately after the run, the isolated UI displayed a running state. A single
+thread dump, newly written after its isolated trigger was consumed, contained
+no `lta-runner` thread. On a subsequent browser reload the isolated UI showed
+idle. This reproduces a stale rendered running indicator, but it does not
+identify why the original process was previously reported as still running.
+In particular, `ExecutionLogger.close()` remains unconfirmed as a cause.
+
+At closeout, the original app was not responding on `127.0.0.1:8501`, and no
+matching Streamlit process was found by the read-only process check. No
+recovery action was taken. The original `.app_data`, `Testing` workflow, and
+successful `smoke_csv2` evidence were not accessed or changed during this
+closeout.
+
+If the issue recurs, collect a same-process thread dump while the affected
+worker is still present, using the opt-in local diagnostic. Use a verified
+local data directory and preserve the dump for analysis. Do not infer a
+production fix from the isolated run or clear the active-run guard based only
+on terminal database status.

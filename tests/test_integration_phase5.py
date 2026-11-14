@@ -111,7 +111,9 @@ def test_documented_task_runs_end_to_end(site, e2e_settings, db,
             if snap["status"] == "awaiting_approval" and not granted:
                 granted = True
                 approvals["n"] += 1
-                state.give_approval(True)
+                assert state.give_approval(
+                    snap["execution_id"], snap["approval_request_id"], True
+                )
             time.sleep(0.05)
 
     threading.Thread(target=_approve, daemon=True).start()

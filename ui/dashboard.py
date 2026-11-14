@@ -37,6 +37,9 @@ def render(db: Database, settings: Settings) -> None:
         st.session_state.nav_request = "Create Automation"
         st.rerun()
     if quick2.button("▶️ Run a saved automation", use_container_width=True):
+        st.session_state.pop("selected_execution", None)
+        st.session_state.pop("execution_history_selection", None)
+        st.session_state.pop("run_workflow_id", None)
         st.session_state.nav_request = "Execution Monitor"
         st.rerun()
     if quick3.button("🗂️ Open automation library", use_container_width=True):
@@ -68,6 +71,8 @@ def render(db: Database, settings: Settings) -> None:
             if exec_row["error"]:
                 left.caption(f"⚠️ {exec_row['error']}")
             if right.button("View", key=f"view_{exec_row['execution_id']}"):
-                st.session_state.selected_execution = exec_row["execution_id"]
+                st.session_state.pop("run_workflow_id", None)
+                st.session_state.view_execution_id = exec_row["execution_id"]
+                st.session_state["execution_monitor_workflow_id"] = exec_row["workflow_id"]
                 st.session_state.nav_request = "Execution Monitor"
                 st.rerun()

@@ -1,0 +1,12 @@
+# Development/test dependencies. Install this file for the complete test env.
+# Runtime and transitive runtime pins are shared with requirements.txt.
+-r requirements.txt
+
+# Direct test dependency:
+pytest==9.1.1
+
+# Test-only transitive dependencies (excluding packaging, pinned at runtime):
+colorama==0.4.6
+iniconfig==2.3.1
+pluggy==1.6.0
+Pygments==2.21.0

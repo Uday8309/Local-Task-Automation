@@ -101,6 +101,22 @@ def test_sensitive_click_is_flagged():
     assert result.workflow.steps[0].sensitive is True
 
 
+def test_yaml_risky_steps_are_marked_for_approval():
+    yaml_doc = """\
+name: Imported instructions
+steps:
+  - step_id: navigate
+    action: open_url
+    url: https://example.com/api/orders/submit
+  - step_id: folder
+    action: create_folder
+    target: reports
+"""
+    result = parse_documentation("YAML", "", yaml_doc, filename="flow.yaml")
+    assert [step.sensitive for step in result.workflow.steps] == [True, True]
+    assert validate_workflow(result.workflow) == []
+
+
 def test_verify_url_parsed():
     result = parse_documentation("V", "", "Verify the URL contains /reports\n")
     step = result.workflow.steps[0]
@@ -248,4 +264,3 @@ def test_shipped_example_docs_parse():
         "open_url", "verify_text", "verify_url", "take_screenshot",
     ]
     assert validate_workflow(result2.workflow) == []
-

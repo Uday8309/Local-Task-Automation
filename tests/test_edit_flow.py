@@ -109,6 +109,31 @@ def test_edit_workflow_with_expected_outcome_loads_it(
     )
 
 
+def test_editor_rejects_save_of_unflagged_risky_edit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wf = _wf()
+    at = _make_at(monkeypatch, tmp_path, wf)
+    at.button(key=f"edit_{wf.workflow_id}").click().run()
+
+    at.selectbox(key=f"act_{wf.workflow_id}_0").set_value("click").run()
+    at.text_input(key=f"tgt_{wf.workflow_id}_0").set_value(
+        "role=button[name=Continue]"
+    ).run()
+    at.checkbox(key=f"sens_{wf.workflow_id}_0").set_value(False).run()
+
+    save_button = next(button for button in at.button
+                       if button.label == "💾 Save workflow")
+    assert save_button.disabled
+    assert any("mark this step sensitive" in str(message.value)
+               for message in at.caption)
+    stored = Database(
+        tmp_path / "lta_edit_test" / "automation.db"
+    ).get_workflow(wf.workflow_id)
+    assert stored is not None
+    assert stored.steps[0].action == "open_url"
+
+
 def test_execution_monitor_open_in_editor_routes_to_edit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -130,10 +155,33 @@ def test_execution_monitor_open_in_editor_routes_to_edit(
         "else:\n"
         "    execution_monitor.render(db, settings)\n"
     )
-    at = _make_at(monkeypatch, tmp_path, _wf(workflow_id="wf_edit_invalid",
-                                             steps=[Step(step_id="step_1", action="bogus_action",
-                                                         timeout=30, retry_count=0)]),
-                  script=script)
+    invalid = _wf(workflow_id="wf_edit_invalid")
+    invalid.steps[0].action = "click"
+    invalid.steps[0].target = ""
+    invalid.steps[0].requires_manual = True
+
+    data_dir = tmp_path / "lta_edit_test"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db = Database(data_dir / "automation.db")
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, name, description, version, "
+            "yaml_content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                invalid.workflow_id,
+                invalid.name,
+                invalid.description,
+                invalid.version,
+                invalid.to_yaml(),
+                invalid.created_at,
+                invalid.updated_at,
+            ),
+        )
+    monkeypatch.setenv("LTA_DATA_DIR", str(data_dir))
+    monkeypatch.chdir(ROOT)
+    at = AppTest.from_string(script, default_timeout=30)
+    at.run()
+    assert not at.exception, f"page raised on library: {at.exception!r}"
 
     at.button(key="open_in_editor").click().run()
     assert not at.exception, f"page raised after Open in editor: {at.exception!r}"

@@ -50,6 +50,7 @@ def _sample_workflow() -> Workflow:
                 description="Click submit",
                 timeout=30,
                 retry_count=1,
+                sensitive=True,
             ),
         ],
         timeout=600,
@@ -70,6 +71,7 @@ def _sensitive_workflow() -> Workflow:
                 target="label=API key",
                 value="sk_live_51AbCdEfGhIjKlMnOpQrStUvWxYz",
                 description="Enter API key",
+                sensitive=True,
             ),
             Step(
                 step_id="s2",
@@ -94,9 +96,9 @@ def _machine_specific_workflow() -> Workflow:
         description="Uses local files and desktop.",
         version=1,
         steps=[
-            Step(step_id="s1", action="copy_file", target="C:\\Data\\input.csv", value="C:\\Data\\output.csv"),
+            Step(step_id="s1", action="copy_file", target="C:\\Data\\input.csv", value="C:\\Data\\output.csv", sensitive=True),
             Step(step_id="s2", action="read_csv", target="C:\\Data\\input.csv", description="Read input"),
-            Step(step_id="s3", action="desktop_click", target="1234,567", description="Click desktop"),
+            Step(step_id="s3", action="desktop_click", target="1234,567", description="Click desktop", retry_count=0, sensitive=True),
         ],
     )
 
@@ -198,7 +200,7 @@ def test_manifest_sensitive_steps_flag():
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
 
-    assert manifest["sensitive_steps"] == 1
+    assert manifest["sensitive_steps"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +305,26 @@ def test_import_valid_workflow_round_trip(db: Database):
     loaded = db.get_workflow(wf.workflow_id)
     assert loaded is not None
     assert loaded.name == wf.name
+
+
+def test_import_rejects_risky_action_without_sensitive_flag(db: Database):
+    workflow = Workflow(
+        workflow_id="wf_import_risky",
+        name="Imported risky action",
+        steps=[
+            Step(
+                step_id="submit",
+                action="click",
+                target="role=button[name=Continue]",
+                description="Continue",
+            )
+        ],
+    )
+
+    with pytest.raises(WorkflowImportError, match="sensitive"):
+        import_workflow(export_workflow(workflow), db)
+
+    assert db.get_workflow(workflow.workflow_id) is None
 
 
 def test_import_duplicate_workflow_id_rejected(db: Database):

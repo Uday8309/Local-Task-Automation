@@ -10,17 +10,20 @@ Responsibilities:
 * Stop only the server this launcher started (never unrelated processes).
 
 The server is always launched with the project's ``.streamlit/config.toml``
-(localhost bind, telemetry off). Process management is delegated to small
+(localhost bind, Streamlit usage statistics disabled). Process management is delegated to small
 helpers below, which the test suite mocks; no real server is started in tests.
 """
 
 from __future__ import annotations
 
 import os
+import json
+import signal
 import socket
 import subprocess
 import sys
 import time
+import uuid
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +33,8 @@ from typing import Callable, List, Optional
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8501
 DEFAULT_TIMEOUT_SECONDS = 60.0
+GRACEFUL_STOP_TIMEOUT_SECONDS = 50.0
+FORCED_STOP_TIMEOUT_SECONDS = 5.0
 
 # Packages the app imports at startup; checked before launching so the user
 # gets an actionable message instead of a half-started server.
@@ -58,6 +63,7 @@ class RunReport:
     started: bool = False
     reused: bool = False
     pid: Optional[int] = None
+    launch_id: Optional[str] = None
     url: str = APP_URL
     errors: List[str] = field(default_factory=list)
 
@@ -85,6 +91,11 @@ def pid_file(root: Path) -> Path:
 def server_log_path(root: Path) -> Path:
     """Location of the Streamlit server log written on launch."""
     return Path(root) / ".app_data" / "server.log"
+
+
+def shutdown_status_path(root: Path, launch_id: str) -> Path:
+    """Location of the app's result for a unique server launch."""
+    return Path(root) / ".app_data" / f"shutdown-{launch_id}.status"
 
 
 # ---------------------------------------------------------------------------
@@ -173,17 +184,38 @@ def check_playwright_browser(python_exe: Path) -> CheckResult:
 def read_server_pid(root: Path) -> Optional[int]:
     """Return the recorded server PID, or None if absent/unreadable."""
     try:
-        text = pid_file(root).read_text(encoding="utf-8").strip()
+        data = json.loads(pid_file(root).read_text(encoding="utf-8"))
+        return int(data["pid"])
     except OSError:
         return None
+    except (ValueError, KeyError, TypeError):
+        try:
+            return int(pid_file(root).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+
+
+def read_server_record(root: Path) -> Optional[dict]:
+    """Read the launch identity record; legacy PID-only records are invalid."""
     try:
-        return int(text)
-    except ValueError:
+        record = json.loads(pid_file(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
+    required = ("pid", "launch_id", "creation_time", "executable", "command_line")
+    if not isinstance(record, dict) or any(key not in record for key in required):
+        return None
+    return record
+
+
+def write_server_record(root: Path, record: dict) -> None:
+    """Persist PID and immutable identity for the launched server."""
+    pf = pid_file(root)
+    pf.parent.mkdir(parents=True, exist_ok=True)
+    pf.write_text(json.dumps(record), encoding="utf-8")
 
 
 def write_server_pid(root: Path, pid: int) -> None:
-    """Persist the server PID so a later stop targets exactly this process."""
+    """Compatibility helper for PID-only records; these are never stoppable."""
     pf = pid_file(root)
     pf.parent.mkdir(parents=True, exist_ok=True)
     pf.write_text(str(pid), encoding="utf-8")
@@ -215,6 +247,180 @@ def is_pid_alive(pid: int) -> bool:
     return True
 
 
+def _windows_creation_time(pid: int) -> Optional[int]:
+    """Return a process object's creation FILETIME using a process handle."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    )
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        creation = wintypes.FILETIME()
+        exit_time = wintypes.FILETIME()
+        kernel_time = wintypes.FILETIME()
+        user_time = wintypes.FILETIME()
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            return None
+        return (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def get_process_identity(pid: int) -> Optional[dict]:
+    """Read executable, command line, and creation identity without dependencies."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        script = (
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; "
+            "if ($null -eq $p) { exit 2 }; "
+            "$p | Select-Object ProcessId,ExecutablePath,CommandLine "
+            "| ConvertTo-Json -Compress"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            data = json.loads(result.stdout) if result.returncode == 0 else None
+            creation_time = _windows_creation_time(pid)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        if not isinstance(data, dict) or creation_time is None:
+            return None
+        return {
+            "creation_time": creation_time,
+            "executable": os.path.normcase(
+                os.path.abspath(data.get("ExecutablePath") or "")
+            ),
+            "command_line": data.get("CommandLine") or "",
+        }
+
+    proc = Path("/proc") / str(pid)
+    try:
+        stat = (proc / "stat").read_text(encoding="utf-8")
+        # The command name may contain spaces and parentheses; parse after its
+        # final close paren, where field 22 is the 20th remaining value.
+        fields = stat[stat.rfind(")") + 2:].split()
+        creation_time = fields[19]
+        executable = os.path.realpath(proc / "exe")
+        command_line = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode()
+    except (OSError, IndexError, UnicodeError):
+        return None
+    return {
+        "creation_time": creation_time,
+        "executable": executable,
+        "command_line": command_line.strip(),
+    }
+
+
+def process_matches_record(record: dict) -> bool:
+    """Fail closed unless the live process still matches its launch record."""
+    live = get_process_identity(int(record["pid"]))
+    if live is None:
+        return False
+    expected_executable = os.path.normcase(os.path.abspath(record["executable"]))
+    live_executable = os.path.normcase(os.path.abspath(live["executable"]))
+    return (
+        live["creation_time"] == record["creation_time"]
+        and live_executable == expected_executable
+        and live["command_line"] == record["command_line"]
+        and f"--lta-launch-id {record['launch_id']}" in live["command_line"]
+    )
+
+
+def _terminate_verified_process(record: dict) -> bool:
+    """Terminate only the verified process object, never a reused PID."""
+    pid = int(record["pid"])
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        from ctypes import wintypes
+
+        kernel32.OpenProcess.argtypes = (
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+        )
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.GetProcessTimes.argtypes = (
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        )
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(
+            0x0001 | 0x1000, False, pid
+        )  # TERMINATE | QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            if _windows_creation_time_from_handle(kernel32, handle) != record["creation_time"]:
+                return False
+            return bool(kernel32.TerminateProcess(handle, 1))
+        finally:
+            kernel32.CloseHandle(handle)
+    if not process_matches_record(record):
+        return False
+    try:
+        # Only signal the dedicated group created by launch_server. A moved
+        # process or a reused PID must not widen the termination target.
+        if os.getpgid(pid) != pid:
+            return False
+        os.killpg(pid, getattr(signal, "SIGKILL", 9))
+    except OSError:
+        return False
+    return True
+
+
+def _windows_creation_time_from_handle(kernel32, handle) -> Optional[int]:
+    import ctypes
+    from ctypes import wintypes
+
+    creation = wintypes.FILETIME()
+    exit_time = wintypes.FILETIME()
+    kernel_time = wintypes.FILETIME()
+    user_time = wintypes.FILETIME()
+    if not kernel32.GetProcessTimes(
+        handle,
+        ctypes.byref(creation),
+        ctypes.byref(exit_time),
+        ctypes.byref(kernel_time),
+        ctypes.byref(user_time),
+    ):
+        return None
+    return (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+
+
 def is_healthy(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
                timeout: float = 2.0) -> bool:
     """True if the Streamlit health endpoint responds on host:port."""
@@ -236,17 +442,19 @@ def is_port_open(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
 
 def is_our_server_running(root: Path, host: str = DEFAULT_HOST,
                           port: int = DEFAULT_PORT) -> Optional[int]:
-    """Return our recorded PID if it is alive AND healthy; else clean up.
+    """Return a verified server PID if alive and healthy.
 
-    A stale PID (process gone) is cleared and reported as "not ours". A
-    recorded PID that is alive but not serving healthy traffic keeps its
-    record (so stop_server can still target it) but reports "not running".
+    A dead process is cleared. A live but unverified process remains recorded
+    and is never treated as launcher-owned.
     """
-    pid = read_server_pid(root)
-    if pid is None:
+    record = read_server_record(root)
+    if record is None:
         return None
+    pid = int(record["pid"])
     if not is_pid_alive(pid):
         clear_server_pid(root)
+        return None
+    if not process_matches_record(record):
         return None
     if not is_healthy(host, port):
         return None
@@ -266,27 +474,70 @@ def launch_server(root: Path, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT
     are captured for troubleshooting. Returns an object exposing ``pid``.
     """
     python = venv_python(root)
+    launch_id = uuid.uuid4().hex
+    status_path = shutdown_status_path(root, launch_id)
+    try:
+        status_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot clear launch status marker {status_path}: {exc}"
+        ) from exc
     log = server_log_path(root)
     log.parent.mkdir(parents=True, exist_ok=True)
     handle = log.open("w", encoding="utf-8")
     creationflags = 0
+    launch_options = {}
     if os.name == "nt":
         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
-    proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-        [
-            str(python), "-m", "streamlit", "run", "app.py",
-            "--server.address", host,
-            "--server.port", str(port),
-            "--server.headless", "true",
-            "--browser.gatherUsageStats", "false",
-        ],
-        cwd=str(root),
-        stdout=handle,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        creationflags=creationflags,
-    )
-    return SimpleNamespace(pid=proc.pid, process=proc)
+    else:
+        # Isolate this server in a group that can be identity-checked before
+        # the forced-shutdown fallback signals its descendants.
+        launch_options["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+            [
+                str(python), str(root / "scripts" / "streamlit_entry.py"),
+                "--lta-launch-id", launch_id,
+                "run", "app.py",
+                "--server.address", host,
+                "--server.port", str(port),
+                "--server.headless", "true",
+                "--browser.gatherUsageStats", "false",
+            ],
+            cwd=str(root),
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            creationflags=creationflags,
+            **launch_options,
+        )
+    finally:
+        handle.close()
+    identity = get_process_identity(proc.pid)
+    if identity is None:
+        raise RuntimeError(
+            f"Server process {proc.pid} started, but its identity could not be "
+            "verified; it was left running and will not be managed."
+        )
+    record = {
+        "pid": proc.pid,
+        "launch_id": launch_id,
+        **identity,
+    }
+    if (
+        os.path.normcase(os.path.abspath(identity["executable"]))
+        != os.path.normcase(os.path.abspath(python))
+        or f"--lta-launch-id {launch_id}" not in identity["command_line"]
+    ):
+        raise RuntimeError(
+            f"Server process {proc.pid} started, but its command identity did "
+            "not match this launch; it was left running unmanaged."
+        )
+    write_server_record(root, record)
+    return SimpleNamespace(pid=proc.pid, process=proc, launch_id=launch_id,
+                           identity=record)
 
 
 def wait_for_health(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
@@ -316,8 +567,33 @@ def ensure_running(root: Path, host: str = DEFAULT_HOST, port: int = DEFAULT_POR
     if our_pid is not None:
         report.reused = True
         report.pid = our_pid
+        record = read_server_record(root)
+        report.launch_id = record["launch_id"] if record else None
         _maybe_open_browser(report, open_browser, browser_opener)
         return report
+
+    if pid_file(root).exists():
+        record = read_server_record(root)
+        if record is None:
+            report.errors.append(
+                "A server PID record exists but has no verifiable launch "
+                "identity. It will not be signaled or replaced."
+            )
+            return report
+        recorded_pid = int(record["pid"])
+        if is_pid_alive(recorded_pid):
+            if not process_matches_record(record):
+                report.errors.append(
+                    f"PID {recorded_pid} no longer matches the recorded "
+                    "launch identity. It will not be signaled or replaced."
+                )
+            else:
+                report.errors.append(
+                    f"Recorded server {recorded_pid} is alive but unhealthy; "
+                    "it will not be replaced automatically."
+                )
+            return report
+        clear_server_pid(root)
 
     if is_healthy(host, port):
         report.reused = True
@@ -343,9 +619,13 @@ def ensure_running(root: Path, host: str = DEFAULT_HOST, port: int = DEFAULT_POR
         return report
 
     # 4. Launch and wait for health.
-    proc = launch_server(root, host, port)
+    try:
+        proc = launch_server(root, host, port)
+    except (OSError, RuntimeError) as exc:
+        report.errors.append(str(exc))
+        return report
     report.pid = proc.pid
-    write_server_pid(root, proc.pid)
+    report.launch_id = proc.launch_id
     if not wait_for_health(host, port):
         report.errors.append(
             "The server did not become healthy in time. "
@@ -359,14 +639,15 @@ def ensure_running(root: Path, host: str = DEFAULT_HOST, port: int = DEFAULT_POR
 
 
 def stop_server(root: Path, host: str = DEFAULT_HOST,
-                port: int = DEFAULT_PORT) -> CheckResult:
+                port: int = DEFAULT_PORT,
+                graceful_timeout: float = GRACEFUL_STOP_TIMEOUT_SECONDS
+                ) -> CheckResult:
     """Stop only the server this launcher started.
 
     Never touches a healthy server it did not start, and never kills
     unrelated processes.
     """
-    pid = read_server_pid(root)
-    if pid is None:
+    if not pid_file(root).exists():
         if is_healthy(host, port):
             return CheckResult(
                 False,
@@ -375,28 +656,142 @@ def stop_server(root: Path, host: str = DEFAULT_HOST,
             )
         return CheckResult(True, "There is nothing to stop; no server is running.")
 
+    record = read_server_record(root)
+    if record is None:
+        return CheckResult(
+            False,
+            "The recorded server has no verifiable launch identity. "
+            "No process was signaled or terminated.",
+        )
+    pid = int(record["pid"])
     if not is_pid_alive(pid):
         clear_server_pid(root)
+        status = _consume_shutdown_status(
+            root, record["launch_id"], pid
+        )
+        if status == "completed":
+            return CheckResult(True, f"Server {pid} completed graceful shutdown.")
+        if status == "incomplete":
+            return CheckResult(
+                False,
+                f"Server {pid} exited after reporting incomplete shutdown.",
+            )
         return CheckResult(True, "Recorded server is already stopped.")
 
-    if os.name == "nt":
-        subprocess.run(  # noqa: S603 - fixed argv, no shell
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            text=True,
+    if not process_matches_record(record):
+        return CheckResult(
+            False,
+            f"PID {pid} does not match the recorded launch identity; it may "
+            "have been reused. No process was signaled or terminated.",
         )
-    else:  # pragma: no cover - Windows-focused launcher
-        import signal
 
-        os.kill(pid, signal.SIGTERM)
+    graceful_signal = (
+        signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM
+    )
+    try:
+        os.kill(pid, graceful_signal)
+    except OSError as exc:
+        return CheckResult(
+            False,
+            f"Could not request graceful shutdown for server {pid}: {exc}. "
+            "The server was not forcefully terminated.",
+        )
 
-    for _ in range(30):
-        if not is_pid_alive(pid):
-            break
-        time.sleep(0.2)
+    if _wait_for_process_exit(record, graceful_timeout):
+        clear_server_pid(root)
+        status = _consume_shutdown_status(
+            root, record["launch_id"], pid
+        )
+        if status == "completed":
+            return CheckResult(True, f"Graceful shutdown completed for server {pid}.")
+        if status == "incomplete":
+            return CheckResult(
+                False,
+                f"Server {pid} exited, but the application reported incomplete "
+                "shutdown.",
+            )
+        return CheckResult(
+            False,
+            f"Server {pid} exited after the graceful request, but shutdown "
+            "completion could not be confirmed.",
+        )
+
+    if not process_matches_record(record):
+        return CheckResult(
+            False,
+            f"PID {pid} changed identity during graceful shutdown; refusing "
+            "force termination.",
+        )
+    if not _force_terminate(record):
+        return CheckResult(
+            False,
+            f"Could not safely force-terminate verified server {pid}. "
+            "The process was not targeted.",
+        )
+    if not _wait_for_process_exit(record, FORCED_STOP_TIMEOUT_SECONDS):
+        return CheckResult(
+            False,
+            f"Graceful shutdown timed out and force termination did not stop "
+            f"server {pid}.",
+        )
 
     clear_server_pid(root)
-    return CheckResult(True, f"Stopped server (PID {pid}).")
+    status = _consume_shutdown_status(root, record["launch_id"], pid)
+    detail = (
+        "The application had reported incomplete shutdown. "
+        if status == "incomplete"
+        else ""
+    )
+    return CheckResult(
+        True,
+        f"Graceful shutdown deadline expired; forcefully terminated server "
+        f"{pid}. {detail}Forced termination may interrupt unfinished work.",
+    )
+
+
+def _wait_for_process_exit(record: dict, timeout: float,
+                           poll_interval: float = 0.1) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
+    pid = int(record["pid"])
+    while is_pid_alive(pid):
+        identity = get_process_identity(pid)
+        if identity is not None and not process_matches_record(record):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_interval, remaining))
+    return True
+
+
+def _force_terminate(record: dict) -> bool:
+    """Force-stop only the verified process object after the grace period."""
+    return _terminate_verified_process(record)
+
+
+def _consume_shutdown_status(
+    root: Path, launch_id: str, pid: int
+) -> Optional[str]:
+    path = shutdown_status_path(root, launch_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    try:
+        path.unlink()
+    except OSError:
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("launch_id") != launch_id
+        or data.get("process_id") != pid
+    ):
+        return None
+    if data.get("completed") is True:
+        return "completed"
+    if data.get("completed") is False:
+        return "incomplete"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -441,4 +836,3 @@ def _default_browser_opener(url: str) -> None:
     import webbrowser
 
     webbrowser.open(url)
-
