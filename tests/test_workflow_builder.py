@@ -349,13 +349,21 @@ def test_builder_desktop_workflow_rejected_by_scheduler(
 
 
 def test_builder_cannot_create_retrying_desktop_input():
-    """Desktop input rows default to zero retries and must validate."""
-    rows = [_row("desktop_click", target="1,1", retry_count=0, sensitive=True)]
+    """Builder flags risky desktop input; backend rejects an unflagged Step."""
+    from automation.validator import validate_step
+
+    rows = [_row("desktop_click", target="1,1", retry_count=0)]
+    built = B.steps_from_rows(rows)
+    assert built[0].sensitive is True
     assert B.validate_rows(rows) == []
-    unflagged = [_row("desktop_click", target="1,1", retry_count=0)]
-    assert any("sensitive" in error for error in B.validate_rows(unflagged))
-    bad = [_row("desktop_click", target="1,1", retry_count=3)]
-    bad[0]["sensitive"] = True
+
+    unflagged = Step(
+        step_id="s_unflagged", action="desktop_click", target="1,1",
+        retry_count=0, sensitive=False,
+    )
+    assert any("sensitive" in error for error in validate_step(unflagged))
+
+    bad = [_row("desktop_click", target="1,1", retry_count=3, sensitive=True)]
     assert B.validate_rows(bad)  # rejected by the validator
 
 
