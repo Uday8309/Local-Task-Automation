@@ -42,6 +42,106 @@ jobs:
       - name: Install pinned test dependencies
         run: python -m pip install -r requirements-dev.txt
 
+      - name: Create diagnostic subprocess wrapper
+        shell: pwsh
+        run: |
+          $wrapperPath = Join-Path $env:RUNNER_TEMP "run_diagnostic.py"
+          @'
+          import os
+          import subprocess
+          import sys
+          import time
+          import traceback
+
+          def write_output(exit_code, child_exit_code, elapsed):
+              output_path = os.environ["GITHUB_OUTPUT"]
+              with open(output_path, "a", encoding="utf-8", newline="\n") as output:
+                  output.write(f"exit_code={exit_code}\n")
+                  output.write(f"child_exit_code={child_exit_code}\n")
+                  output.write(f"elapsed_seconds={elapsed:.3f}\n")
+
+          def collect_after_interrupt(process):
+              try:
+                  return process.communicate(timeout=10)
+              except subprocess.TimeoutExpired:
+                  process.terminate()
+                  try:
+                      return process.communicate(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      process.kill()
+                      return process.communicate()
+
+          if len(sys.argv) < 3 or sys.argv[1] != "--":
+              print("Usage: run_diagnostic.py -- <command> [args...]", file=sys.stderr)
+              write_output(127, "not_started", 0.0)
+              raise SystemExit(127)
+
+          started = time.monotonic()
+          process = None
+          stdout = ""
+          stderr = ""
+          child_exit_code = "not_started"
+          exit_code = 127
+          interrupted = False
+
+          try:
+              process = subprocess.Popen(
+                  sys.argv[2:],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+              )
+              try:
+                  stdout, stderr = process.communicate()
+              except KeyboardInterrupt:
+                  interrupted = True
+                  traceback.print_exc(file=sys.stderr)
+                  stdout, stderr = collect_after_interrupt(process)
+
+              child_exit_code = process.returncode
+              exit_code = child_exit_code
+              if interrupted and exit_code == 0:
+                  exit_code = 130
+          except KeyboardInterrupt:
+              interrupted = True
+              traceback.print_exc(file=sys.stderr)
+              if process is not None:
+                  stdout, stderr = collect_after_interrupt(process)
+                  child_exit_code = process.returncode
+                  exit_code = child_exit_code if child_exit_code not in (None, 0) else 130
+              else:
+                  exit_code = 130
+          except Exception:
+              traceback.print_exc(file=sys.stderr)
+              if process is not None:
+                  if process.poll() is None:
+                      process.kill()
+                  stdout, stderr = process.communicate()
+                  child_exit_code = process.returncode
+                  exit_code = child_exit_code if child_exit_code else 1
+
+          if stdout:
+              sys.stdout.write(stdout)
+              sys.stdout.flush()
+          if stderr:
+              sys.stderr.write(stderr)
+              sys.stderr.flush()
+
+          elapsed = time.monotonic() - started
+          print(f"Child process exit code: {child_exit_code}", file=sys.stderr)
+          print(f"Reported exit code: {exit_code}", file=sys.stderr)
+          print(f"Elapsed seconds: {elapsed:.3f}", file=sys.stderr)
+          try:
+              write_output(exit_code, child_exit_code, elapsed)
+          except Exception:
+              traceback.print_exc(file=sys.stderr)
+              exit_code = exit_code or 1
+
+          raise SystemExit(exit_code)
+          '@ | Set-Content -Path $wrapperPath -Encoding utf8
+
       - name: Case A — Minimal Streamlit AppTest
         id: minimal
         continue-on-error: true
@@ -60,23 +160,10 @@ jobs:
               raise RuntimeError(f"Minimal AppTest raised: {app.exception!r}")
           '@ | Set-Content -Path $scriptPath -Encoding utf8
 
-          $stdoutPath = Join-Path $diagnosticDir "stdout.txt"
-          $stderrPath = Join-Path $diagnosticDir "stderr.txt"
-          $timer = [System.Diagnostics.Stopwatch]::StartNew()
-          $process = Start-Process -FilePath python `
-            -ArgumentList ('"' + $scriptPath + '"') `
-            -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath
-          $timer.Stop()
-
-          Write-Output "=== Case A stdout ==="
-          if (Test-Path $stdoutPath) { Get-Content -Path $stdoutPath -Raw }
-          Write-Output "=== Case A stderr ==="
-          if (Test-Path $stderrPath) { Get-Content -Path $stderrPath -Raw }
-          Write-Output "Case A exit code: $($process.ExitCode)"
-          Write-Output "Case A elapsed seconds: $([math]::Round($timer.Elapsed.TotalSeconds, 3))"
-          "exit_code=$($process.ExitCode)" | Add-Content -Path $env:GITHUB_OUTPUT
+          $wrapperPath = Join-Path $env:RUNNER_TEMP "run_diagnostic.py"
+          Write-Output "=== Case A: Minimal Streamlit AppTest ==="
+          & python $wrapperPath -- python $scriptPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Case B — LTA AppTest
         id: lta
@@ -87,28 +174,13 @@ jobs:
           $dataDir = Join-Path $diagnosticDir "data"
           New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
           $env:LTA_DATA_DIR = $dataDir
-          $stdoutPath = Join-Path $diagnosticDir "stdout.txt"
-          $stderrPath = Join-Path $diagnosticDir "stderr.txt"
 
-          $timer = [System.Diagnostics.Stopwatch]::StartNew()
-          $process = Start-Process -FilePath python `
-            -ArgumentList @(
-              "-m", "pytest",
-              "tests/test_edit_flow.py::test_actual_app_routes_create_and_edit_as_distinct_modes",
-              "-vv", "-s", "--tb=long", "--full-trace"
-            ) `
-            -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath
-          $timer.Stop()
-
-          Write-Output "=== Case B stdout ==="
-          if (Test-Path $stdoutPath) { Get-Content -Path $stdoutPath -Raw }
-          Write-Output "=== Case B stderr ==="
-          if (Test-Path $stderrPath) { Get-Content -Path $stderrPath -Raw }
-          Write-Output "Case B exit code: $($process.ExitCode)"
-          Write-Output "Case B elapsed seconds: $([math]::Round($timer.Elapsed.TotalSeconds, 3))"
-          "exit_code=$($process.ExitCode)" | Add-Content -Path $env:GITHUB_OUTPUT
+          $wrapperPath = Join-Path $env:RUNNER_TEMP "run_diagnostic.py"
+          Write-Output "=== Case B: LTA AppTest ==="
+          & python $wrapperPath -- python -m pytest `
+            "tests/test_edit_flow.py::test_actual_app_routes_create_and_edit_as_distinct_modes" `
+            -vv -s --tb=long --full-trace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Fail if either diagnostic failed
         if: always()
