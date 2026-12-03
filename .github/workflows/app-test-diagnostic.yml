@@ -1,0 +1,118 @@
+name: Windows AppTest diagnostic
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: app-test-diagnostic-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  app-test-diagnostic:
+    name: Python 3.14.10 AppTest diagnostics · Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14.10"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install locked dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Case A — Minimal Streamlit AppTest
+        id: minimal
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $diagnosticDir = Join-Path $env:RUNNER_TEMP "lta-apptest-minimal"
+          New-Item -ItemType Directory -Path $diagnosticDir -Force | Out-Null
+          $scriptPath = Join-Path $diagnosticDir "minimal_apptest.py"
+          @'
+          from streamlit.testing.v1 import AppTest
+
+          app = AppTest.from_string(
+              'import streamlit as st\nst.write("AppTest startup diagnostic")'
+          ).run()
+          if app.exception:
+              raise RuntimeError(f"Minimal AppTest raised: {app.exception!r}")
+          '@ | Set-Content -Path $scriptPath -Encoding utf8
+
+          $stdoutPath = Join-Path $diagnosticDir "stdout.txt"
+          $stderrPath = Join-Path $diagnosticDir "stderr.txt"
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          $process = Start-Process -FilePath python `
+            -ArgumentList ('"' + $scriptPath + '"') `
+            -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $stdoutPath `
+            -RedirectStandardError $stderrPath
+          $timer.Stop()
+
+          Write-Output "=== Case A stdout ==="
+          if (Test-Path $stdoutPath) { Get-Content -Path $stdoutPath -Raw }
+          Write-Output "=== Case A stderr ==="
+          if (Test-Path $stderrPath) { Get-Content -Path $stderrPath -Raw }
+          Write-Output "Case A exit code: $($process.ExitCode)"
+          Write-Output "Case A elapsed seconds: $([math]::Round($timer.Elapsed.TotalSeconds, 3))"
+          "exit_code=$($process.ExitCode)" | Add-Content -Path $env:GITHUB_OUTPUT
+
+      - name: Case B — LTA AppTest
+        id: lta
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $diagnosticDir = Join-Path $env:RUNNER_TEMP ("lta-apptest-target-" + [guid]::NewGuid().ToString("N"))
+          $dataDir = Join-Path $diagnosticDir "data"
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          $env:LTA_DATA_DIR = $dataDir
+          $stdoutPath = Join-Path $diagnosticDir "stdout.txt"
+          $stderrPath = Join-Path $diagnosticDir "stderr.txt"
+
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          $process = Start-Process -FilePath python `
+            -ArgumentList @(
+              "-m", "pytest",
+              "tests/test_edit_flow.py::test_actual_app_routes_create_and_edit_as_distinct_modes",
+              "-vv", "-s", "--tb=long", "--full-trace"
+            ) `
+            -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $stdoutPath `
+            -RedirectStandardError $stderrPath
+          $timer.Stop()
+
+          Write-Output "=== Case B stdout ==="
+          if (Test-Path $stdoutPath) { Get-Content -Path $stdoutPath -Raw }
+          Write-Output "=== Case B stderr ==="
+          if (Test-Path $stderrPath) { Get-Content -Path $stderrPath -Raw }
+          Write-Output "Case B exit code: $($process.ExitCode)"
+          Write-Output "Case B elapsed seconds: $([math]::Round($timer.Elapsed.TotalSeconds, 3))"
+          "exit_code=$($process.ExitCode)" | Add-Content -Path $env:GITHUB_OUTPUT
+
+      - name: Fail if either diagnostic failed
+        if: always()
+        shell: pwsh
+        env:
+          CASE_A_EXIT_CODE: ${{ steps.minimal.outputs.exit_code }}
+          CASE_B_EXIT_CODE: ${{ steps.lta.outputs.exit_code }}
+        run: |
+          if ($env:CASE_A_EXIT_CODE -ne "0" -or $env:CASE_B_EXIT_CODE -ne "0") {
+            Write-Error "Diagnostic failure: Case A=$env:CASE_A_EXIT_CODE; Case B=$env:CASE_B_EXIT_CODE"
+            exit 1
+          }
