@@ -1,17 +1,22 @@
 name: Windows AppTest diagnostic
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
+    paths:
+      - ".github/workflows/app-test-diagnostic.yml"
+      - "app.py"
+      - "automation/**"
+      - "ui/**"
+      - "tests/test_edit_flow.py"
+      - "requirements.txt"
+      - "requirements-dev.txt"
   workflow_dispatch:
 
 concurrency:
   group: app-test-diagnostic-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -25,7 +30,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v6
 
-      - name: Set up Python
+      - name: Set up Python 3.14.10
         uses: actions/setup-python@v7
         with:
           python-version: "3.14.10"
@@ -34,7 +39,7 @@ jobs:
             requirements.txt
             requirements-dev.txt
 
-      - name: Install locked dependencies
+      - name: Install pinned test dependencies
         run: python -m pip install -r requirements-dev.txt
 
       - name: Case A — Minimal Streamlit AppTest
