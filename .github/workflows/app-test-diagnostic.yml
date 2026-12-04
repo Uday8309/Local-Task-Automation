@@ -1,0 +1,51 @@
+name: AppTest startup diagnostic
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/app-test-diagnostic.yml"
+      - "app.py"
+      - "automation/**"
+      - "ui/**"
+      - "tests/test_edit_flow.py"
+      - "requirements.txt"
+      - "requirements-dev.txt"
+
+concurrency:
+  group: app-test-diagnostic-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  app-test:
+    name: Target AppTest · Windows · Python 3.14.10
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.14.10
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14.10"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install pinned test dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Run only the affected AppTest
+        shell: pwsh
+        run: |
+          $env:LTA_DATA_DIR = Join-Path $env:RUNNER_TEMP "lta-app-test-diagnostic"
+          New-Item -ItemType Directory -Force -Path $env:LTA_DATA_DIR | Out-Null
+          python --version
+          python -m pip show streamlit pytest
+          python -m pytest "tests/test_edit_flow.py::test_actual_app_routes_create_and_edit_as_distinct_modes" -vv -s --tb=long --full-trace
