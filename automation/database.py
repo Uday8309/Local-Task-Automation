@@ -312,6 +312,39 @@ class Database:
             )
         self._mirror_yaml(workflow)
 
+    def create_workflow(self, workflow: Workflow) -> None:
+        """Insert a new workflow without replacing an existing workflow ID.
+
+        Unlike save_workflow(), this method is create-only. The primary-key
+        constraint is enforced by SQLite inside the INSERT transaction, so
+        import operations cannot overwrite a workflow if another session
+        creates the same ID between a preflight check and persistence.
+        """
+        from .validator import validate_workflow
+
+        errors = validate_workflow(workflow)
+        if errors:
+            raise ValueError("Workflow is invalid: " + "; ".join(errors))
+
+        workflow.updated_at = now_iso()
+        yaml_content = workflow.to_yaml()
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO workflows (workflow_id, name, description, version,
+                                          yaml_content, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    workflow.workflow_id,
+                    workflow.name,
+                    workflow.description,
+                    workflow.version,
+                    yaml_content,
+                    workflow.created_at,
+                    workflow.updated_at,
+                ),
+            )
+        self._mirror_yaml(workflow)
+
     def _mirror_yaml(self, workflow: Workflow) -> None:
         """Write the workflow YAML next to the other application data."""
         try:

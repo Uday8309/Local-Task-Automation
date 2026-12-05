@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 from datetime import datetime, timedelta
 from typing import Generator
 
@@ -123,20 +126,30 @@ def test_lifecycle_doc_to_builder_edit_to_execution(
         target=lambda: run_result.append(runner.run()), daemon=True
     )
     run_thread.start()
-    approval_received = False
-    try:
-        _approve_sensitive(state, True)
-        approval_received = True
-    finally:
-        if not approval_received and run_thread.is_alive():
-            runner.stop_event.set()
+    # The workflow includes several approval-gated browser actions.
+    # Approve each distinct request as it is raised instead of acknowledging
+    # only the first sensitive step.
+    import time
+    deadline = time.monotonic() + 130
+    while run_thread.is_alive() and time.monotonic() < deadline:
+        snapshot = state.snapshot()
+        if snapshot["status"] == "awaiting_approval":
             assert state.give_approval(
+                snapshot["execution_id"],
+                snapshot["approval_request_id"],
+                True,
+            )
+        run_thread.join(timeout=0.05)
+    if run_thread.is_alive():
+        runner.stop_event.set()
+        snapshot = state.snapshot()
+        if snapshot["status"] == "awaiting_approval":
+            state.give_approval(
                 snapshot["execution_id"],
                 snapshot["approval_request_id"],
                 False,
             )
-            run_thread.join(timeout=10)
-    run_thread.join(timeout=130)
+        run_thread.join(timeout=10)
     assert not run_thread.is_alive(), "Workflow runner did not finish in time."
     assert run_result, "Workflow runner exited without returning a status."
     status = run_result[0]
@@ -221,7 +234,8 @@ def test_e2e_values_never_persist_in_plain_text(hsite, he2e, db) -> None:
     wf = Workflow(workflow_id="wf_red", name="redact", timeout=60, steps=[
         Step(step_id="s1", action="open_url", url=hsite.url("/form")),
         Step(step_id="s2", action="fill",
-             target='role=textbox[name="Full name"]', value=secret),
+             target='role=textbox[name="Full name"]', value=secret,
+             sensitive=True),
     ])
     assert validate_workflow(wf) == []
     execution_id = new_id("exec_")
@@ -231,8 +245,18 @@ def test_e2e_values_never_persist_in_plain_text(hsite, he2e, db) -> None:
     logger.on_line = state.append_log
     db.create_execution(execution_id, wf.workflow_id, wf.name,
                         len(wf.steps))
-    status = WorkflowRunner(wf, he2e, db, state, logger).run()
-    assert status == "success"
+    runner = WorkflowRunner(wf, he2e, db, state, logger)
+    run_result: list[str] = []
+    import threading
+    run_thread = threading.Thread(
+        target=lambda: run_result.append(runner.run()), daemon=True
+    )
+    run_thread.start()
+    _approve_sensitive(state, True)
+    run_thread.join(timeout=30)
+    assert not run_thread.is_alive(), "Sensitive value workflow did not finish."
+    assert run_result and run_result[0] == "success"
+    status = run_result[0]
     record = db.get_execution(execution_id)
     blob = " ".join(str(v) for v in record.values())
     assert secret not in blob
@@ -282,8 +306,16 @@ def test_scheduler_deleted_workflow_records_failed_run(db, settings) -> None:
 def test_scheduler_failed_and_blocked_runs_recorded(db, settings) -> None:
     """Failed validation and sensitive blocks leave history rows."""
     bad = _wf("wf_bad")
+    # Insert a deliberately invalid legacy row directly so the scheduler can
+    # verify its defensive validation path; normal saves reject this workflow.
     bad.steps[0].action = "not_a_real_action"
-    db.save_workflow(bad)
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, name, description, version, "
+            "yaml_content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (bad.workflow_id, bad.name, bad.description, bad.version,
+             bad.to_yaml(), bad.created_at, bad.updated_at),
+        )
     locked = _wf("wf_locked")
     locked.steps[0].sensitive = True
     db.save_workflow(locked)

@@ -126,8 +126,9 @@ def classify_step_risk(step: Step) -> str:
     """Return why a step requires approval, or an empty string if low risk.
 
     Action-level rules cover operations whose effects cannot be established
-    safely from workflow-authored descriptions. Navigation remains unflagged
-    unless its URL components or step details contain a clear mutation
+    safely from workflow-authored descriptions. Read-only verification and
+    observation actions are not classified from their displayed text alone.
+    Navigation is flagged when URL components contain a clear mutation
     indicator. URL indicators are conservative signals, not a way to prove a
     destination is safe: a site can mutate state on an ordinary-looking URL.
     """
@@ -153,14 +154,11 @@ def classify_step_risk(step: Step) -> str:
         ):
             return "navigation URL indicates a potentially state-changing operation"
 
-    context = " ".join(
-        (step.description, step.target, step.value, step.url)
-    ).lower()
-    if any(
-        re.search(rf"\b{re.escape(word)}\b", context)
-        for word in SENSITIVE_KEYWORDS
-    ):
-        return "step details indicate a potentially sensitive operation"
+    # Text used only for verification or observation must not become an
+    # approval request merely because it contains a business word such as
+    # "order" (for example, verifying the "Order confirmed" banner). Mutating
+    # actions are covered by the action rules above; navigation is covered by
+    # its normalized URL check.
     return ""
 
 
@@ -222,6 +220,7 @@ def validate_step(step: Step) -> List[str]:
     if step.action not in ALLOWED_ACTIONS:
         errors.append(f"{label}: unknown action '{step.action}'.")
         return errors
+
     if step.requires_manual:
         errors.append(f"{label}: still requires manual configuration.")
     if step.timeout <= 0:
@@ -278,13 +277,12 @@ def validate_step(step: Step) -> List[str]:
             errors.append(f"{label}: write_csv requires an output path.")
     elif action in DESKTOP_ACTIONS:
         errors.extend(validate_desktop_step(step, label))
-    if action not in DESKTOP_ACTIONS:
-        risk = classify_step_risk(step)
-        if risk and not step.sensitive:
-            errors.append(
-                f"{label}: {risk}; mark this step sensitive to require "
-                "execution-bound approval."
-            )
+    risk = classify_step_risk(step)
+    if risk and not step.sensitive:
+        errors.append(
+            f"{label}: {risk}; mark this step sensitive to require "
+            "execution-bound approval."
+        )
     return errors
 
 

@@ -345,6 +345,36 @@ def test_import_duplicate_workflow_id_rejected(db: Database):
     assert db.get_workflow(wf.workflow_id).name == "Export Test Workflow"
 
 
+def test_import_duplicate_id_race_does_not_overwrite(db: Database, monkeypatch):
+    """A concurrent create between preflight and INSERT must not replace data."""
+    existing = _sample_workflow()
+    existing.name = "Original workflow"
+    db.save_workflow(existing)
+
+    incoming = _sample_workflow()
+    incoming.name = "Replacement workflow"
+    package = export_workflow(incoming)
+
+    # Simulate another session winning the race after the import preflight
+    # lookup. The database primary key must still reject the create-only INSERT.
+    real_get_workflow = db.get_workflow
+
+    def hide_existing_during_preflight(workflow_id):
+        if workflow_id == existing.workflow_id:
+            return None
+        return real_get_workflow(workflow_id)
+
+    monkeypatch.setattr(db, "get_workflow", hide_existing_during_preflight)
+    with pytest.raises(WorkflowImportError, match="already exists"):
+        import_workflow(package, db)
+
+    monkeypatch.undo()
+    stored = db.get_workflow(existing.workflow_id)
+    assert stored is not None
+    assert stored.name == "Original workflow"
+    assert len(db.list_workflows()) == 1
+
+
 def test_import_name_collision_warning(db: Database):
     """Same name, different ID: import succeeds with a warning."""
     existing = _sample_workflow()

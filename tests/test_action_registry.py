@@ -168,10 +168,11 @@ def test_desktop_screenshot_optional_target_and_builder_strictness():
     for name in ("rename_file", "extract_text"):
         fields = {f["name"]: f for f in builder.ACTION_CATALOG[name]}
         assert fields["value"]["required"] is True, name
-    assert validate_step(Step(step_id="s1", action="rename_file",
-                              target="a")) == []
-    assert validate_step(Step(step_id="s1", action="extract_text",
-                              target="role=heading")) == []
+    rename = Step(step_id="s1", action="rename_file", target="a",
+                  sensitive=True)
+    extract = Step(step_id="s1", action="extract_text", target="role=heading")
+    assert validate_step(rename) == []
+    assert validate_step(extract) == []
 
 
 def test_all_five_csv_actions_explicit():

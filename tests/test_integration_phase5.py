@@ -12,6 +12,8 @@ covered by mocked tests plus the manual-only smoke script
 
 from __future__ import annotations
 
+import threading
+
 import time
 from typing import Generator
 
@@ -108,8 +110,7 @@ def test_documented_task_runs_end_to_end(site, e2e_settings, db,
             snap = state.snapshot()
             if snap["status"] in ("success", "failed", "stopped", "rejected"):
                 return
-            if snap["status"] == "awaiting_approval" and not granted:
-                granted = True
+            if snap["status"] == "awaiting_approval":
                 approvals["n"] += 1
                 assert state.give_approval(
                     snap["execution_id"], snap["approval_request_id"], True
@@ -121,7 +122,7 @@ def test_documented_task_runs_end_to_end(site, e2e_settings, db,
     snapshot = state.snapshot()
 
     assert status == "success", snapshot["error"]
-    assert approvals["n"] == 1              # approval gate fired once
+    assert approvals["n"] >= 1             # each gated action was explicitly approved
     assert all(s["status"] == "success" for s in snapshot["steps"])
 
     import os
@@ -138,9 +139,29 @@ def test_failure_is_reported_accurately_end_to_end(site, e2e_settings, db):
         Step(step_id="s1", action="open_url", url=site.url("/form")),
         Step(step_id="s2", action="click",
              target='role=button[name="Does Not Exist"]', timeout=5,
-             retry_count=0),
+             retry_count=0, sensitive=True),
     ])
-    status, state = _execute(wf, e2e_settings, db, "exec_fail")
+    import threading
+    state = runner_mod.RunState("exec_fail", wf)
+    logger = ExecutionLogger("exec_fail", e2e_settings.logs_dir,
+                             save_to_file=False)
+    logger.on_line = state.append_log
+    db.create_execution("exec_fail", wf.workflow_id, wf.name, len(wf.steps))
+    runner = WorkflowRunner(wf, e2e_settings, db, state, logger)
+    run_result: list[str] = []
+    thread = threading.Thread(target=lambda: run_result.append(runner.run()),
+                              daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while thread.is_alive() and time.monotonic() < deadline:
+        approval = state.snapshot()
+        if approval["status"] == "awaiting_approval":
+            state.give_approval(approval["execution_id"],
+                                approval["approval_request_id"], True)
+        thread.join(timeout=0.05)
+    assert not thread.is_alive(), "Failure-path workflow did not finish."
+    assert run_result
+    status = run_result[0]
     assert status == "failed"
     snapshot = state.snapshot()
     assert snapshot["steps"][1]["status"] == "failed"
@@ -159,11 +180,31 @@ def test_file_operations_sandboxed_end_to_end(e2e_settings, db,
     # allowed_directories list (set by the e2e_settings fixture).
     wf = Workflow(workflow_id="wf_files", name="files", timeout=60, steps=[
         Step(step_id="s1", action="create_folder",
-             target=str(allowed_dir / "inbox")),
+             target=str(allowed_dir / "inbox"), sensitive=True),
         Step(step_id="s2", action="create_folder",
-             target=str(outside / "escape")),
+             target=str(outside / "escape"), sensitive=True),
     ])
-    status, state = _execute(wf, e2e_settings, db, "exec_files")
+    state = runner_mod.RunState("exec_files", wf)
+    logger = ExecutionLogger("exec_files", e2e_settings.logs_dir,
+                             save_to_file=False)
+    logger.on_line = state.append_log
+    db.create_execution("exec_files", wf.workflow_id, wf.name, len(wf.steps))
+    runner = WorkflowRunner(wf, e2e_settings, db, state, logger)
+    run_result: list[str] = []
+    import threading
+    thread = threading.Thread(target=lambda: run_result.append(runner.run()),
+                              daemon=True)
+    thread.start()
+    import time
+    deadline = time.monotonic() + 20
+    while thread.is_alive() and time.monotonic() < deadline:
+        snapshot = state.snapshot()
+        if snapshot["status"] == "awaiting_approval":
+            state.give_approval(snapshot["execution_id"],
+                                snapshot["approval_request_id"], True)
+        thread.join(timeout=0.05)
+    assert not thread.is_alive(), "File workflow did not finish."
+    status = run_result[0] if run_result else state.status
     assert status == "failed"                       # step 2 blocked
     import os
     assert os.path.isdir(str(allowed_dir / "inbox"))  # step 1 succeeded

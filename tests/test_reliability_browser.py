@@ -57,6 +57,29 @@ def _execute(workflow, settings, db, execution_id):
     return runner.run(), state
 
 
+def _execute_with_approval(workflow, settings, db, execution_id, approvals):
+    """Run a workflow and approve each action-gated step as a test operator."""
+    state = runner_mod.RunState(execution_id, workflow)
+    logger = ExecutionLogger(execution_id, settings.logs_dir, save_to_file=False)
+    logger.on_line = state.append_log
+    db.create_execution(execution_id, workflow.workflow_id, workflow.name,
+                        len(workflow.steps))
+    runner = WorkflowRunner(workflow, settings, db, state, logger)
+    outcomes = []
+    thread = threading.Thread(target=lambda: outcomes.append(runner.run()), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 60
+    while thread.is_alive() and time.monotonic() < deadline:
+        snapshot = state.snapshot()
+        if snapshot["status"] == "awaiting_approval":
+            approvals["count"] += 1
+            state.give_approval(snapshot["execution_id"],
+                                snapshot["approval_request_id"], True)
+        thread.join(timeout=0.05)
+    assert not thread.is_alive(), "Approval-gated workflow did not finish."
+    return outcomes[0] if outcomes else state.status, state
+
+
 # ---------------------------------------------------------------------------
 # Normal navigation, forms and verification
 # ---------------------------------------------------------------------------
@@ -65,17 +88,21 @@ def test_full_form_flow_succeeds(site, browser_settings, db):
         "form_flow",
         Step(step_id="s1", action="open_url", url=site.url("/form"), timeout=20),
         Step(step_id="s2", action="fill", target='label="Full name"',
-             value="Ada Lovelace"),
+             value="Ada Lovelace", sensitive=True),
         Step(step_id="s3", action="select_option", target='label="Color"',
-             value="blue"),
-        Step(step_id="s4", action="check", target='label="I agree to the terms"'),
-        Step(step_id="s5", action="click", target='role=button[name="Place order"]'),
+             value="blue", sensitive=True),
+        Step(step_id="s4", action="check", target='label="I agree to the terms"',
+             sensitive=True),
+        Step(step_id="s5", action="click", target='role=button[name="Place order"]',
+             sensitive=True),
         Step(step_id="s6", action="verify_text", value="Order confirmed successfully",
              timeout=10),
         Step(step_id="s7", action="verify_url", value="/thanks", timeout=5),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_form")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(wf, browser_settings, db, "exec_form", approvals)
     assert status == "success", state.error
+    assert approvals["count"] == 4
 
 
 def test_invalid_input_verification_step(site, browser_settings, db):
@@ -83,13 +110,19 @@ def test_invalid_input_verification_step(site, browser_settings, db):
     wf = _wf(
         "invalid_input",
         Step(step_id="s1", action="open_url", url=site.url("/invalid"), timeout=20),
-        Step(step_id="s2", action="fill", target='label="Email"', value="not-an-email"),
-        Step(step_id="s3", action="click", target='role=button[name="Register"]'),
+        Step(step_id="s2", action="fill", target='label="Email"', value="not-an-email",
+             sensitive=True),
+        Step(step_id="s3", action="click", target='role=button[name="Register"]',
+             sensitive=True),
         Step(step_id="s4", action="verify_text", value="Error: invalid email",
              timeout=10),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_invalid")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_invalid", approvals
+    )
     assert status == "success", state.error
+    assert approvals["count"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -138,13 +171,18 @@ def test_successful_download_saves_and_verifies(site, browser_settings, db):
     wf = _wf(
         "download_ok",
         Step(step_id="s1", action="open_url", url=site.url("/thanks"), timeout=20),
-        Step(step_id="s2", action="click", target='role=link[name="Download the report"]'),
+        Step(step_id="s2", action="click", target='role=link[name="Download the report"]',
+             sensitive=True),
         Step(step_id="s3", action="wait_for_download", value="reports",
-             timeout=15, retry_count=0),
+             timeout=15, retry_count=0, sensitive=True),
         Step(step_id="s4", action="verify_file_exists", target="reports/report.csv"),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_dl_ok")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_dl_ok", approvals
+    )
     assert status == "success", state.error
+    assert approvals["count"] == 2
     saved = browser_settings.download_path / "reports" / "report.csv"
     assert saved.exists()
     assert b"month,amount" in saved.read_bytes()
@@ -154,11 +192,15 @@ def test_failed_download_reports_failure(site, browser_settings, db):
     wf = _wf(
         "download_bad",
         Step(step_id="s1", action="open_url", url=site.url("/thanks"), timeout=20),
-        Step(step_id="s2", action="click", target='role=link[name="Broken download"]'),
+        Step(step_id="s2", action="click", target='role=link[name="Broken download"]',
+             sensitive=True),
         Step(step_id="s3", action="wait_for_download", value="broken",
-             timeout=10, retry_count=0),
+             timeout=10, retry_count=0, sensitive=True),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_dl_bad")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_dl_bad", approvals
+    )
     # The truncated download must surface as a failure, never as success.
     assert status == "failed"
     assert state.error
@@ -171,11 +213,15 @@ def test_changed_selector_accessible_role_still_works(site, browser_settings, db
     wf = _wf(
         "changed_ok",
         Step(step_id="s1", action="open_url", url=site.url("/changed"), timeout=20),
-        Step(step_id="s2", action="click", target="testid=stable-target"),
+        Step(step_id="s2", action="click", target="testid=stable-target", sensitive=True),
         Step(step_id="s3", action="verify_text", value="clicked", timeout=5),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_changed")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_changed", approvals
+    )
     assert status == "success", state.error
+    assert approvals["count"] == 1
 
 
 def test_changed_selector_raw_id_fails_cleanly(site, browser_settings, db):
@@ -184,10 +230,14 @@ def test_changed_selector_raw_id_fails_cleanly(site, browser_settings, db):
         "changed_bad",
         Step(step_id="s1", action="open_url", url=site.url("/changed"), timeout=20),
         Step(step_id="s2", action="click", target="css=#target-does-not-exist",
-             timeout=2, retry_count=0),
+             timeout=2, retry_count=0, sensitive=True),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_changed_bad")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_changed_bad", approvals
+    )
     assert status == "failed"
+    assert approvals["count"] == 1
     assert "Cannot click" in state.error
 
 
@@ -198,11 +248,16 @@ def test_popup_click_keeps_main_page_usable(site, browser_settings, db):
     wf = _wf(
         "popup",
         Step(step_id="s1", action="open_url", url=site.url("/popup"), timeout=20),
-        Step(step_id="s2", action="click", target="css=#open", timeout=5),
+        Step(step_id="s2", action="click", target="css=#open", timeout=5,
+             sensitive=True),
         Step(step_id="s3", action="verify_text", value="Popup page", timeout=5),
     )
-    status, state = _execute(wf, browser_settings, db, "exec_popup")
+    approvals = {"count": 0}
+    status, state = _execute_with_approval(
+        wf, browser_settings, db, "exec_popup", approvals
+    )
     assert status == "success", state.error
+    assert approvals["count"] == 1
 
 
 
@@ -269,8 +324,12 @@ def test_recorded_workflow_replays_on_local_site(site, browser_settings, db):
     result = build_parse_result(actions, "Recorded flow", "reliability test")
     workflow = result.workflow
     assert validate_workflow(workflow) == []
-    status, state = _execute(workflow, browser_settings, db, "exec_recorded")
-    assert status == "success", state.error
+    approvals = {"count": 0}
+    result, state = _execute_with_approval(
+        workflow, browser_settings, db, "exec_recorded", approvals
+    )
+    assert result == "success", state.error
+    assert approvals["count"] >= 1
 
 
 def test_verify_text_matches_visible_text(site, browser_settings, db):

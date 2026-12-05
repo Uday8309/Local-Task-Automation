@@ -200,7 +200,126 @@ def test_actual_app_routes_create_and_edit_as_distinct_modes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The real navigation loads edit mode and clears it when leaving."""
+    import builtins
+    import sys
+    import threading
+    import time
+    import traceback
+    from datetime import datetime, timezone
+
+    diagnostic_log = tmp_path / "apptest-startup-diagnostic.log"
+    diagnostic_lock = threading.Lock()
+    runner_lock = threading.Lock()
+    runner_observation = {}
+    previous_thread_profile = threading.getprofile()
+    previous_runner_stack = None
+
+    def record(message: str) -> None:
+        thread = threading.current_thread()
+        line = (
+            f"{datetime.now(timezone.utc).isoformat()} "
+            f"thread={thread.name!r}:{thread.ident} {message}\n"
+        )
+        with diagnostic_lock:
+            with diagnostic_log.open("a", encoding="utf-8") as output:
+                output.write(line)
+                output.flush()
+
+    def capture_threads(label: str) -> None:
+        nonlocal previous_runner_stack
+        frames = sys._current_frames()
+        thread_lines = [f"=== {label} ===\n"]
+        runner_thread_seen = False
+        runner_frame = None
+        for thread in threading.enumerate():
+            frame = frames.get(thread.ident) if thread.ident is not None else None
+            thread_lines.append(
+                f"--- thread name={thread.name!r} ident={thread.ident} "
+                f"native_id={thread.native_id} alive={thread.is_alive()} ---\n"
+            )
+            target = getattr(thread, "_target", None)
+            runner = getattr(target, "__self__", None)
+            if thread.name == "ScriptRunner.scriptThread":
+                runner_thread_seen = True
+                runner_frame = frame
+                thread_lines.append(
+                    f"runner_id={id(runner) if runner is not None else None} "
+                    f"runner_type={type(runner).__name__ if runner is not None else None}\n"
+                )
+                events = getattr(runner, "events", ())
+                event_data = getattr(runner, "event_data", ())
+                thread_lines.append(f"runner_events={[str(event) for event in events]!r}\n")
+                for event, data in zip(events, event_data):
+                    details = {
+                        key: repr(data[key])
+                        for key in ("exception", "uncaught_exception")
+                        if key in data
+                    }
+                    if details:
+                        thread_lines.append(
+                            f"runner_event_detail event={event!s} {details!r}\n"
+                        )
+            if frame is not None:
+                thread_lines.extend(traceback.format_stack(frame))
+        with runner_lock:
+            observed_runner = dict(runner_observation)
+        if observed_runner:
+            runner = observed_runner["runner"]
+            runner_thread = observed_runner["thread"]
+            events = tuple(getattr(runner, "events", ()))
+            event_data = tuple(getattr(runner, "event_data", ()))
+            alive = runner_thread.is_alive()
+            thread_lines.append(
+                f"captured_runner_id={id(runner)} "
+                f"thread_name={runner_thread.name!r} "
+                f"thread_ident={runner_thread.ident} "
+                f"thread_alive={alive} "
+                f"thread_seen_in_enumerate={runner_thread_seen} "
+                f"script_stopped={runner.script_stopped()}\n"
+            )
+            thread_lines.append(
+                f"captured_runner_events={[str(event) for event in events]!r}\n"
+            )
+            for event, data in zip(events, event_data):
+                details = {
+                    key: repr(data[key])
+                    for key in ("exception", "uncaught_exception")
+                    if key in data
+                }
+                if details:
+                    thread_lines.append(
+                        f"captured_runner_event_detail event={event!s} {details!r}\n"
+                    )
+            if alive and runner_frame is not None:
+                stack_signature = tuple(
+                    (frame.f_code.co_filename, frame.f_code.co_name, frame.f_lineno)
+                    for frame, _ in traceback.walk_stack(runner_frame)
+                )
+                if previous_runner_stack is None:
+                    state = "alive; first stack sample"
+                elif stack_signature == previous_runner_stack:
+                    state = "alive; stack unchanged since previous sample"
+                else:
+                    state = "alive; stack changed since previous sample"
+                previous_runner_stack = stack_signature
+                thread_lines.append(f"runner_observation={state}\n")
+            elif alive:
+                thread_lines.append("runner_observation=alive; stack not available\n")
+            else:
+                thread_lines.append("runner_observation=thread terminated\n")
+        else:
+            thread_lines.append(
+                "ScriptRunner thread reference not captured by profile hook.\n"
+            )
+        with diagnostic_lock:
+            with diagnostic_log.open("a", encoding="utf-8") as output:
+                output.writelines(thread_lines)
+                output.flush()
+
+    record(f"diagnostic log: {diagnostic_log}")
+    record("before app import")
     import app
+    record("after app import")
 
     wf = _wf()
     _make_at(monkeypatch, tmp_path, wf)
@@ -222,10 +341,165 @@ def test_actual_app_routes_create_and_edit_as_distinct_modes(
             status="success",
         ),
     )
+    monkeypatch.setattr(app, "start_thread_stack_diagnostics", lambda data_dir: None)
+    scheduler_mock = lambda db, settings: object()
+    monkeypatch.setattr(
+        app.SCHEDULES_SERVICE, "ensure_started", scheduler_mock
+    )
     app.get_database.clear()
+    app._start_scheduler_once.clear()
+
+    original_get_data_dir = app.get_data_dir
+
+    def traced_get_data_dir():
+        record("before data directory resolution")
+        try:
+            result = original_get_data_dir()
+        except BaseException as exc:
+            record(f"data directory resolution raised {type(exc).__name__}: {exc!r}")
+            raise
+        record(f"after data directory resolution: {result}")
+        return result
+
+    monkeypatch.setattr(app, "get_data_dir", traced_get_data_dir)
+
+    original_database_init = Database.__init__
+
+    def traced_database_init(self, *args, **kwargs):
+        record(f"before database initialization: path={args[0] if args else kwargs.get('db_path')}")
+        try:
+            result = original_database_init(self, *args, **kwargs)
+        except BaseException as exc:
+            record(f"database initialization raised {type(exc).__name__}: {exc!r}")
+            raise
+        record("after database initialization")
+        return result
+
+    monkeypatch.setattr(Database, "__init__", traced_database_init)
+
+    original_recovery = Database.recover_stale_manual_executions
+
+    def traced_recovery(self, *args, **kwargs):
+        record("before stale execution recovery")
+        try:
+            result = original_recovery(self, *args, **kwargs)
+        except BaseException as exc:
+            record(f"stale execution recovery raised {type(exc).__name__}: {exc!r}")
+            raise
+        record(f"after stale execution recovery: recovered={result}")
+        return result
+
+    monkeypatch.setattr(Database, "recover_stale_manual_executions", traced_recovery)
+
+    original_load_settings = app.load_settings
+
+    def traced_load_settings():
+        record("before settings loading")
+        try:
+            result = original_load_settings()
+        except BaseException as exc:
+            record(f"settings loading raised {type(exc).__name__}: {exc!r}")
+            raise
+        record("after settings loading")
+        return result
+
+    monkeypatch.setattr(app, "load_settings", traced_load_settings)
+
+    def traced_scheduler_guard(db, settings):
+        record("before mocked scheduler guard")
+        result = scheduler_mock(db, settings)
+        record("after mocked scheduler guard")
+        return result
+
+    monkeypatch.setattr(
+        app.SCHEDULES_SERVICE, "ensure_started", traced_scheduler_guard
+    )
+
+    original_dashboard_render = app.dashboard.render
+
+    def traced_dashboard_render(db, settings):
+        record("before dashboard rendering")
+        try:
+            result = original_dashboard_render(db, settings)
+        except BaseException as exc:
+            record(f"dashboard rendering raised {type(exc).__name__}: {exc!r}")
+            raise
+        record("after dashboard rendering")
+        return result
+
+    monkeypatch.setattr(app.dashboard, "render", traced_dashboard_render)
+
+    marker_name = "_lta_apptest_startup_diagnostic_marker"
+    previous_marker = getattr(builtins, marker_name, None)
+    had_previous_marker = hasattr(builtins, marker_name)
+    setattr(builtins, marker_name, record)
+    stop_observer = threading.Event()
+
+    def observe_runner() -> None:
+        while not stop_observer.is_set():
+            capture_threads("periodic thread snapshot")
+            stop_observer.wait(0.05)
+
+    def capture_runner_profile(frame, event, _arg) -> None:
+        if (
+            event != "call"
+            or frame.f_code.co_name != "_run_script_thread"
+            or "streamlit" not in frame.f_code.co_filename.lower()
+        ):
+            return
+        sys.setprofile(previous_thread_profile)
+        runner = frame.f_locals.get("self")
+        thread = threading.current_thread()
+        if runner is not None:
+            with runner_lock:
+                runner_observation["runner"] = runner
+                runner_observation["thread"] = thread
+            record(
+                f"captured Streamlit script runner id={id(runner)} "
+                f"thread={thread.name!r}:{thread.ident}"
+            )
+
+    observer = threading.Thread(
+        target=observe_runner,
+        name="lta-apptest-diagnostic-observer",
+        daemon=True,
+    )
 
     try:
-        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
+        threading.setprofile(capture_runner_profile)
+        observer.start()
+        record("before initial real-app AppTest run")
+        print(f"AppTest startup diagnostic log: {diagnostic_log}", flush=True)
+        app_script = (
+            "import builtins\n"
+            f"builtins.{marker_name}('before AppTest script app import')\n"
+            "import app\n"
+            f"builtins.{marker_name}('after AppTest script app import')\n"
+            "app.main()\n"
+        )
+        try:
+            at = AppTest.from_string(app_script, default_timeout=30).run()
+        except KeyboardInterrupt:
+            record("KeyboardInterrupt caught around initial AppTest run")
+            record(traceback.format_exc())
+            capture_threads("KeyboardInterrupt thread snapshot")
+            raise
+        finally:
+            threading.setprofile(previous_thread_profile)
+            record("initial AppTest run returned or raised")
+            stop_observer.set()
+            observer.join(timeout=2)
+            record(f"diagnostic observer stopped={not observer.is_alive()}")
+            capture_threads("final thread snapshot")
+            if had_previous_marker:
+                setattr(builtins, marker_name, previous_marker)
+            else:
+                delattr(builtins, marker_name)
+            print(
+                f"AppTest startup diagnostic log: {diagnostic_log}\n"
+                f"{diagnostic_log.read_text(encoding='utf-8')}",
+                flush=True,
+            )
         assert not at.exception, f"app raised on dashboard: {at.exception!r}"
 
         at.radio(key="page").set_value("Create Automation").run()
@@ -304,4 +578,5 @@ def test_actual_app_routes_create_and_edit_as_distinct_modes(
         assert next(x.value for x in at.text_input if x.label == "Automation name") == ""
         assert at.session_state.get("parse_result") is None
     finally:
+        app._start_scheduler_once.clear()
         app.get_database.clear()
